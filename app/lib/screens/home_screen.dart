@@ -223,8 +223,19 @@ class _ClockTimeCardState extends State<_ClockTimeCard> {
     // leading zero — match that so the digits read the same everywhere.
     final tParts = s.time!.split(':');
     final hour24 = int.tryParse(tParts[0]) ?? 0;
-    final hour12 = hour24 % 12 == 0 ? 12 : hour24 % 12;
-    final minuteStr = tParts.length > 1 ? tParts[1] : '00';
+    final hour12raw = hour24 % 12 == 0 ? 12 : hour24 % 12;
+    // Mirrors the minute side: single-digit hours (1-9) reserve a blank slot
+    // on the OUTER/far side (away from the colon) rather than collapsing to
+    // one digit box -- without this, the hour and minute sides looked
+    // inconsistent (minute showed a dim reserved slot, hour didn't).
+    final hour12 = hour12raw < 10 ? ' $hour12raw' : '$hour12raw';
+    // Single-digit minutes sit next to the colon with the outer slot blank
+    // (' ' renders as a spacer box in SevenSegRow), matching the firmware's
+    // physical LED layout: the near-colon slot lights up first, not the far
+    // one. On the hour (minute 0), both minute digits go dark, same as the
+    // real clock face.
+    final minuteVal = int.tryParse(tParts.length > 1 ? tParts[1] : '0') ?? 0;
+    final minuteStr = minuteVal == 0 ? '  ' : (minuteVal < 10 ? '$minuteVal ' : '$minuteVal');
 
     // date is "YYYY-MM-DD"; the face shows D / M(no leading zero) / Y, same
     // split the HA card does.
@@ -254,7 +265,7 @@ class _ClockTimeCardState extends State<_ClockTimeCard> {
                         child: Row(
                           mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                           children: [
-                            SevenSegRow(hour12.toString(), height: 82),
+                            SevenSegRow(hour12, height: 82),
                             SevenSegColon(
                               dotsOn: _colonOn && online,
                               logoOn: online && (ctl.config?.logo ?? false),

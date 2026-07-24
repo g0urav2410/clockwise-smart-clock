@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Clockwise — a smart brain for a 7-segment wall clock</title>
 <meta name="description" content="Open-source firmware, phone app, and Home Assistant integration that turn a 7-segment wall clock into a local smart clock. Flash it from your browser — no tools needed.">
-<link rel="stylesheet" href="assets/site.css">
+<link rel="stylesheet" href="assets/site.css?v=4">
 </head>
 <body>
 
@@ -157,8 +157,17 @@
       if (!el) return;   // not on this page
       var now = new Date();
       var h12 = now.getHours() % 12; h12 = h12 === 0 ? 12 : h12;
-      document.getElementById('cwh-h').innerHTML = digitsHTML(h12, 84);
-      document.getElementById('cwh-m').innerHTML = digitsHTML(('0' + now.getMinutes()).slice(-2), 84);
+      // Mirrors the minute side: single-digit hours reserve a blank slot on
+      // the OUTER/far side (away from the colon), not a collapsed one-box
+      // display, so both sides of the colon read consistently.
+      var hDisplay = h12 < 10 ? ' ' + h12 : String(h12);
+      document.getElementById('cwh-h').innerHTML = digitsHTML(hDisplay, 84);
+      // Single-digit minutes sit next to the colon, outer slot blank -- matches
+      // the physical clock's actual LED layout. On the hour (minute 0), both
+      // minute digits go dark, same as the real face.
+      var mins = now.getMinutes();
+      var mDisplay = mins === 0 ? '  ' : (mins < 10 ? mins + ' ' : String(mins));
+      document.getElementById('cwh-m').innerHTML = digitsHTML(mDisplay, 84);
       document.getElementById('cwh-d').innerHTML = digitsHTML(('0' + now.getDate()).slice(-2), 40);
       document.getElementById('cwh-mo').innerHTML = digitsHTML(now.getMonth() + 1, 40);
       document.getElementById('cwh-y').innerHTML = digitsHTML(now.getFullYear(), 40);

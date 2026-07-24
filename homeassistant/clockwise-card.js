@@ -289,8 +289,18 @@ class ClockwiseCard extends HTMLElement {
     const offline = onlineState !== undefined ? onlineState !== 'on' : !this._valid(timeState);
     q('.cw').classList.toggle('offline', offline);
     const t = this._valid(timeState) ? timeState.split(':') : [];
-    q('#cw-h').innerHTML = digitsHTML(t[0] || '', 120);
-    q('#cw-m').innerHTML = digitsHTML(t[1] || '', 120);
+    // Mirrors the minute side: single-digit hours (1-9) reserve a blank slot
+    // on the OUTER/far side (away from the colon) instead of collapsing to
+    // one digit box, so both sides of the colon read consistently.
+    const hDisplay = t[0] === undefined ? '' : (t[0].length < 2 ? ' ' + t[0] : t[0]);
+    q('#cw-h').innerHTML = digitsHTML(hDisplay, 120);
+    // Single-digit minutes sit next to the colon, outer slot blank -- matches
+    // the physical clock's actual LED layout (near-colon slot lights first,
+    // not the far one). On the hour (minute 0), both go dark, same as the
+    // real face. ' ' renders as a blank spacer in digitsHTML.
+    const mMin = t[1] !== undefined ? Number(t[1]) : null;
+    const mDisplay = mMin === null ? '' : (mMin === 0 ? '  ' : (mMin < 10 ? mMin + ' ' : String(mMin)));
+    q('#cw-m').innerHTML = digitsHTML(mDisplay, 120);
 
     // date "YYYY-MM-DD"
     const dateState = this._state('sensor', 'date');

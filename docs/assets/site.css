@@ -48,16 +48,20 @@ header.hero .sub{font-size:clamp(16px,2.3vw,20px);color:var(--muted);max-width:5
    (homeassistant/clockwise-card.js) -- this IS the project's visual identity,
    not a simplified stand-in for it. Digits are real 7-segment SVGs (see the
    inline script at the bottom of index.html), not a bold font pretending. */
-.cwhero{margin:34px auto 0;max-width:420px}
+.cwhero{margin:34px auto 0;max-width:100%;display:flex;justify-content:center}
 .cwhero-panel{background:radial-gradient(130% 130% at 50% 0%,#14161c 0,#030304 78%);
-  padding:16px 18px 12px;border-radius:14px;border:1px solid var(--line);overflow-x:auto}
-.cwhero-top{display:flex;align-items:center;gap:8px}
+  padding:16px 18px 12px;border-radius:14px;border:1px solid var(--line);
+  width:fit-content;max-width:100%;overflow-x:auto}
+@media (min-width:600px){.cwhero-panel{zoom:1.15}}
+@media (min-width:900px){.cwhero-panel{zoom:1.3}}
+@media (min-width:1200px){.cwhero-panel{zoom:1.4}}
+.cwhero-top{display:flex;align-items:center;justify-content:center;gap:16px}
 .cwhero-dow{display:flex;flex-direction:column;justify-content:space-between;padding:2px 0}
 .cwhero-dow span{font-family:ui-monospace,"Consolas","SF Mono","Courier New",monospace;
   font-size:12px;font-weight:700;letter-spacing:1.2px;color:#31353d;
-  width:38px;height:13px;display:flex;align-items:center;line-height:1}
+  width:32px;height:13px;display:flex;align-items:center;line-height:1}
 .cwhero-dow span.on{color:#f4f6ff;text-shadow:0 0 10px rgba(230,238,255,.65)}
-.cwhero-time{display:flex;align-items:center;flex:1;justify-content:space-evenly}
+.cwhero-time{display:flex;align-items:center;gap:4px}
 .cwhero-digits{display:flex;gap:6px}
 .cwhero-colon{display:flex;flex-direction:column;align-items:center;height:96px;padding:0 3px}
 .cwhero-logo{width:10px;height:10px;border-radius:50%;background:#26282e;margin-top:2px;flex:0 0 auto}
