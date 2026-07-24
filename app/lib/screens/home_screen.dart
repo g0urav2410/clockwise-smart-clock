@@ -261,18 +261,28 @@ class _ClockTimeCardState extends State<_ClockTimeCard> {
                     crossAxisAlignment: CrossAxisAlignment.center,
                     children: [
                       SevenSegDowColumn(monSunIndex: monSunIndex, height: 82),
+                      // A tight, centered cluster (fixed small gaps) rather
+                      // than spreading hour/colon/minute across the whole
+                      // remaining width -- spaceEvenly left big gaps between
+                      // them, making a single digit (with its now-reserved
+                      // blank slot) look lost in empty space instead of like
+                      // a dense, filled clock face.
                       Expanded(
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                          children: [
-                            SevenSegRow(hour12, height: 82),
-                            SevenSegColon(
-                              dotsOn: _colonOn && online,
-                              logoOn: online && (ctl.config?.logo ?? false),
-                              height: 82,
-                            ),
-                            SevenSegRow(minuteStr, height: 82),
-                          ],
+                        child: Center(
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              SevenSegRow(hour12, height: 82),
+                              const SizedBox(width: 4),
+                              SevenSegColon(
+                                dotsOn: _colonOn && online,
+                                logoOn: online && (ctl.config?.logo ?? false),
+                                height: 82,
+                              ),
+                              const SizedBox(width: 4),
+                              SevenSegRow(minuteStr, height: 82),
+                            ],
+                          ),
                         ),
                       ),
                     ],

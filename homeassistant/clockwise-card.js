@@ -158,7 +158,7 @@ class ClockwiseCard extends HTMLElement {
         .cw .dowcol{display:flex;flex-direction:column;justify-content:space-between;padding:2px 0}
         .cw .dowcol span{font-family:ui-monospace,"Consolas","SF Mono","Courier New",monospace;font-size:14px;font-weight:700;letter-spacing:1.5px;color:#31353d;width:46px;height:15px;display:flex;align-items:center;justify-content:center;line-height:1;text-indent:1.5px}
         .cw .dowcol span.on{color:var(--fg);text-shadow:0 0 10px rgba(230,238,255,.65)}
-        .cw .time{display:flex;align-items:center;flex:1;justify-content:space-evenly}
+        .cw .time{display:flex;align-items:center;flex:1;justify-content:center;gap:10px}
         .cw .digits{display:flex;gap:7px}
         .cw .colon{display:flex;flex-direction:column;align-items:center;height:120px;padding:0 3px}
         .cw .colon .logo{width:11px;height:11px;border-radius:50%;background:#26282e;margin-top:3px;flex:0 0 auto;transition:background .2s,box-shadow .2s}
