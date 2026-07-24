@@ -139,16 +139,9 @@
       g:'11,38.5 35,38.5 38.5,42 35,45.5 11,45.5 7.5,42'
     };
     var DAYS = ['MON','TUE','WED','THU','FRI','SAT','SUN'];
-    // "1" only lights the two right-side segments (b/c, x~37-44 of the 46-wide
-    // box), so a full-width slot leaves a big blank gap on its left -- crop the
-    // viewBox to just around those segments so "1" sits close to its neighbor
-    // instead of floating in the middle of unused space.
-    var VBOX = {'1': {x: 28, w: 18}};
     function digitSVG(ch, h) {
-      var on = SEG[ch] || '';
-      var vb = VBOX[ch] || {x: 0, w: 46};
-      var w = h * vb.w / 84;
-      var s = '<svg width="' + w + '" height="' + h + '" viewBox="' + vb.x + ' 0 ' + vb.w + ' 84" style="display:block;overflow:visible">';
+      var w = h * 46 / 84, on = SEG[ch] || '';
+      var s = '<svg width="' + w + '" height="' + h + '" viewBox="0 0 46 84" style="display:block;overflow:visible">';
       for (var k in SEGP) {
         var lit = on.indexOf(k) >= 0;
         s += '<polygon points="' + SEGP[k] + '" fill="' + (lit ? '#f4f6ff' : '#2c3038') + '"' +
