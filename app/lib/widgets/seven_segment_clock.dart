@@ -32,7 +32,12 @@ class SevenSegDigit extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final w = height * _designW / _designH;
-    if (char == ' ') return SizedBox(width: w, height: height);
+    // ' ' falls through to _segForDigit[' '] ?? '' (no match -> ''), which
+    // paints all 7 segments in the off color -- a dim "unlit digit" shape,
+    // not a hole. A truly empty SizedBox here read as a random gap instead
+    // of a proper (dark) LED digit, which is what made single-digit hours
+    // and minutes look like stretched empty space rather than a filled
+    // clock face.
     return SizedBox(
       width: w,
       height: height,

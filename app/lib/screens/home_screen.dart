@@ -253,77 +253,57 @@ class _ClockTimeCardState extends State<_ClockTimeCard> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           SevenSegPanel(
-            child: Opacity(
-              opacity: online ? 1 : 0.35,
-              child: Column(
-                children: [
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.center,
+            // IntrinsicWidth makes the whole face size to its own content
+            // instead of stretching to the card's full width -- without it,
+            // the amber bar and D/M/Y row (both of which "expand to fill"
+            // when given loose-but-bounded width) dragged the entire panel
+            // out to full card width regardless of how tight the digit row
+            // itself was, which is what made it look stretched with a lot
+            // of dead space around a single hour digit.
+            child: Center(
+              child: IntrinsicWidth(
+                child: Opacity(
+                  opacity: online ? 1 : 0.35,
+                  child: Column(
                     children: [
-                      SevenSegDowColumn(monSunIndex: monSunIndex, height: 82),
-                      // A tight, centered cluster (fixed small gaps) rather
-                      // than spreading hour/colon/minute across the whole
-                      // remaining width -- spaceEvenly left big gaps between
-                      // them, making a single digit (with its now-reserved
-                      // blank slot) look lost in empty space instead of like
-                      // a dense, filled clock face.
-                      Expanded(
-                        child: Center(
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              SevenSegRow(hour12, height: 82),
-                              const SizedBox(width: 4),
-                              SevenSegColon(
-                                dotsOn: _colonOn && online,
-                                logoOn: online && (ctl.config?.logo ?? false),
-                                height: 82,
-                              ),
-                              const SizedBox(width: 4),
-                              SevenSegRow(minuteStr, height: 82),
-                            ],
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.center,
+                        children: [
+                          SevenSegDowColumn(monSunIndex: monSunIndex, height: 82),
+                          const SizedBox(width: 10),
+                          SevenSegRow(hour12, height: 82),
+                          const SizedBox(width: 4),
+                          SevenSegColon(
+                            dotsOn: _colonOn && online,
+                            logoOn: online && (ctl.config?.logo ?? false),
+                            height: 82,
                           ),
-                        ),
+                          const SizedBox(width: 4),
+                          SevenSegRow(minuteStr, height: 82),
+                        ],
+                      ),
+                      const SevenSegAmberBar(),
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          SevenSegLabeledGroup(value: dayStr, label: 'D'),
+                          const SizedBox(width: 14),
+                          SevenSegLabeledGroup(value: monthStr, label: 'M'),
+                          const SizedBox(width: 14),
+                          SevenSegLabeledGroup(value: yearStr, label: 'Y'),
+                        ],
                       ),
                     ],
                   ),
-                  const SevenSegAmberBar(),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      SevenSegLabeledGroup(value: dayStr, label: 'D'),
-                      SevenSegLabeledGroup(value: monthStr, label: 'M'),
-                      SevenSegLabeledGroup(value: yearStr, label: 'Y'),
-                    ],
-                  ),
-                ],
+                ),
               ),
             ),
           ),
-          Padding(
-            padding: EdgeInsets.fromLTRB(14, 8, 14, drifted ? 4 : 12),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Container(
-                  width: 7,
-                  height: 7,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: online ? c.online : c.muted,
-                    boxShadow: online
-                        ? [BoxShadow(color: c.online.withValues(alpha: 0.6), blurRadius: 6)]
-                        : null,
-                  ),
-                ),
-                const SizedBox(width: 6),
-                Text(
-                  online ? 'Connected' : 'Offline',
-                  style: TextStyle(fontSize: 11, color: c.muted),
-                ),
-              ],
-            ),
-          ),
+          // No separate "Connected/Offline" row here -- the device card
+          // above already shows an OnlinePill with the same status, so this
+          // was just repeating it.
+          if (!drifted) const SizedBox(height: 12),
           if (drifted)
             Padding(
               padding: const EdgeInsets.fromLTRB(14, 8, 14, 12),
