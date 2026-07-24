@@ -71,7 +71,11 @@ function digitSVG(ch, h) {
   return s + '</svg>';
 }
 function digitsHTML(num, h) {
-  return String(num).split('').map(c => c === ' ' ? `<span style="display:inline-block;width:${h*46/84}px"></span>` : digitSVG(c, h)).join('');
+  // ' ' used to render as a truly empty spacer -- looked like a random gap
+  // rather than a dark LED digit. digitSVG(' ', h) already does the right
+  // thing on its own (SEG[' '] is undefined, so every segment paints in the
+  // off color), so just let it fall through instead of special-casing it.
+  return String(num).split('').map(c => digitSVG(c, h)).join('');
 }
 
 class ClockwiseCard extends HTMLElement {
