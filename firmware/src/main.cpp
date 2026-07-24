@@ -872,8 +872,20 @@ void renderAll(int h12, int m, int dd, int mo, int yr4, int dowSD) {
     if (h12 >= 10) { setSeg(H1_b); setSeg(H1_c); }
     putDigit(H2seg, h12 % 10);
     if (m > 0) {                               // m==0 (on the hour) -> blank both minute digits, not "00"
-        if (m / 10 > 0) putDigit(M1seg, m / 10);   // blank tens-of-minutes when 0 (e.g. 5:01, not 5:001-look)
-        putDigit(M2seg, m % 10);
+        // Single-digit minutes (1-9) sit in M1, next to the colon -- the same
+        // "leading digit hugs the colon" convention the hour side already
+        // uses (H1 blank, H2 lit, right up against the colon). Used to blank
+        // M1 and always light M2 instead, which put the single digit at the
+        // OUTER edge with the blank gap right next to the colon -- the
+        // opposite of how the hour side reads, and inconsistent across the
+        // colon. 5:01 now shows as blank+5 next to the colon, not 5 out at
+        // the far edge with a gap beside the colon.
+        if (m >= 10) {
+            putDigit(M1seg, m / 10);
+            putDigit(M2seg, m % 10);
+        } else {
+            putDigit(M1seg, m);
+        }
     }
     // "no Con" over the date and year while WiFi is down -- deliberately never
     // over the time, which has to stay readable at a glance whatever else is
