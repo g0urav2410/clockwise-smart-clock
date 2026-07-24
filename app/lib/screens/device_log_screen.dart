@@ -30,22 +30,30 @@ bool _entersManualMode(String cmd) {
   return first == 'c' || first == 'x' || first == 'n' || first == 'p';
 }
 
-const _commandRef = [
+// Split by whether the firmware actually writes the effect to flash or the
+// RTC's battery-backed registers (survives a reboot/power cycle), vs living
+// only in RAM for the current boot. Matches firmware/src/main.cpp's
+// runDebugCmd() exactly -- g/a/f call saveConfig(), w/u write the RTC
+// directly; everything else is session-only.
+const _persistentCommands = [
+  ('a <on> <off>', 'WiFi-down notice timing, seconds'),
+  ('f <hz>', 'Set OE PWM frequency (100-40000)'),
+  ('g', 'Toggle logo LED'),
+  ('w', 'Set RTC to a known value'),
+  ('u <yr> <mo> <dd> <h24> <mn> <s>', 'Set RTC to an exact time'),
+];
+
+const _temporaryCommands = [
   ('s', 'NTP sync now'),
   ('t', 'Read current RTC time'),
   ('v', 'Read raw RTC registers'),
-  ('l', 'Toggle tick log'),
-  ('g', 'Toggle logo LED'),
-  ('a <on> <off>', 'WiFi-down notice timing, seconds'),
-  ('f <hz>', 'Set OE PWM frequency (100-40000)'),
-  ('w', 'Set RTC to a known value'),
-  ('u <yr> <mo> <dd> <h24> <mn> <s>', 'Set RTC to an exact time'),
+  ('l', 'Toggle tick log (this session only)'),
   ('r', 'Resume normal display (undoes manual mode)'),
   ('<number>', 'Light one output (manual mode)'),
   ('n / p', 'Step manual output forward/back'),
   ('c <chip 0-6>', 'Light one chip (manual mode)'),
   ('x', 'Clear manual display'),
-  ('+ / -', 'Nudge brightness'),
+  ('+ / -', 'Nudge brightness (not saved -- resets on reboot)'),
 ];
 
 /// A simple serial-monitor-style view of the clock's small in-RAM event log,
@@ -74,6 +82,14 @@ class _DeviceLogScreenState extends State<DeviceLogScreen> {
   // this, walking away after a manual-mode command leaves the real clock
   // face frozen indefinitely with nothing to notice it.
   bool _weEnteredManualMode = false;
+
+  // The clock's web server handles one request at a time, and this screen
+  // polls every 3s -- a single collided/slow request is normal, not "the
+  // clock went offline". Only show the error screen after a few in a row,
+  // same threshold ClockController already uses for the main connection
+  // banner, instead of flashing an error on every transient miss.
+  int _consecutiveFailures = 0;
+  static const _failuresBeforeError = 3;
 
   ClockApi? _api(BuildContext context) {
     final ctl = context.read<ClockController>();
@@ -111,7 +127,7 @@ class _DeviceLogScreenState extends State<DeviceLogScreen> {
     try {
       final lines = await api.deviceLog();
       if (!mounted) return;
-      setState(() { _lines = lines; _error = null; _loading = false; });
+      setState(() { _lines = lines; _error = null; _loading = false; _consecutiveFailures = 0; });
       if (_scrollCtl.hasClients &&
           _scrollCtl.position.pixels >= _scrollCtl.position.maxScrollExtent - 40) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -121,7 +137,12 @@ class _DeviceLogScreenState extends State<DeviceLogScreen> {
         });
       }
     } catch (e) {
-      if (mounted) setState(() { _error = '$e'; _loading = false; });
+      if (!mounted) return;
+      _consecutiveFailures++;
+      setState(() {
+        _loading = false;
+        if (_consecutiveFailures >= _failuresBeforeError) _error = '$e';
+      });
     }
   }
 
@@ -332,24 +353,20 @@ class _DeviceLogScreenState extends State<DeviceLogScreen> {
                   style: TextStyle(fontSize: 11, color: c.muted)),
               const SizedBox(height: 10),
               ConstrainedBox(
-                constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.5),
+                constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.6),
                 child: SingleChildScrollView(
                   child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      for (final (cmd, desc) in _commandRef)
-                        Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 4),
-                          child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                            SizedBox(
-                              width: 130,
-                              child: Text(
-                                (_isRiskyCmd(cmd.split(' ').first) ? '⚠ ' : '') + cmd,
-                                style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
-                              ),
-                            ),
-                            Expanded(child: Text(desc, style: TextStyle(fontSize: 12, color: c.muted))),
-                          ]),
-                        ),
+                      Text('Persists (survives a reboot)',
+                          style: TextStyle(fontSize: 12, color: c.accent, fontWeight: FontWeight.w600)),
+                      const SizedBox(height: 4),
+                      for (final (cmd, desc) in _persistentCommands) _cmdRow(c, cmd, desc),
+                      const SizedBox(height: 14),
+                      Text('Temporary (this session/boot only)',
+                          style: TextStyle(fontSize: 12, color: c.muted, fontWeight: FontWeight.w600)),
+                      const SizedBox(height: 4),
+                      for (final (cmd, desc) in _temporaryCommands) _cmdRow(c, cmd, desc),
                     ],
                   ),
                 ),
@@ -360,4 +377,18 @@ class _DeviceLogScreenState extends State<DeviceLogScreen> {
       ),
     );
   }
+
+  Widget _cmdRow(ClockColors c, String cmd, String desc) => Padding(
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          SizedBox(
+            width: 130,
+            child: Text(
+              (_isRiskyCmd(cmd.split(' ').first) ? '⚠ ' : '') + cmd,
+              style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+            ),
+          ),
+          Expanded(child: Text(desc, style: TextStyle(fontSize: 12, color: c.muted))),
+        ]),
+      );
 }
