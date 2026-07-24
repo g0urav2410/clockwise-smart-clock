@@ -589,6 +589,26 @@ clear flash marks each second, rather than a 50/50 on/off that only completes
 a cycle every two seconds and is hard to count by eye. This timing is shared
 across the physical clock's LED, the HA card, and this app widget.
 
+**Single-digit hour/minute display (2026-07-24):** both sides of the colon
+reserve two digit-widths always, with a single digit (1-9) sitting in the
+slot **next to the colon** and the other slot going dark — not a collapsed
+one-digit box, and not the reverse (blank next to the colon, digit at the
+outer edge, which is how minutes used to render and read inconsistently
+against the hour side). This is the physical clock's own firmware behavior
+(`renderAll()` in `main.cpp`), mirrored in the app and the HA card so all
+three read the same way. The "blank" slot is drawn as a dim, all-segments-off
+digit shape (not a truly empty gap) — a real UI bug where it briefly
+rendered as invisible empty space (both in the app's `SevenSegDigit` and the
+HA card's `digitsHTML`) made a single digit look like it was floating in
+unexplained empty space rather than sitting in a proper unlit LED slot.
+
+The app's clock face uses a **shared 1.25x scale factor** (digits, colon
+dots, day-column labels, and D/M/Y all scale together) and is wrapped in
+`IntrinsicWidth` + `Center` so the whole face sizes to its own content and
+centers in the card, rather than stretching to the card's full width (which
+is what happens if any piece inside it — e.g. the amber divider bar —
+"expands to fill" available space).
+
 ### The drift warning on Home
 
 Compares what the clock's RTC reports against universal time plus the clock's

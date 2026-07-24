@@ -956,6 +956,24 @@ LED (polled every ~12s, since those change far less often).</p>
 clear flash marks each second, rather than a 50/50 on/off that only completes
 a cycle every two seconds and is hard to count by eye. This timing is shared
 across the physical clock's LED, the HA card, and this app widget.</p>
+<p><strong>Single-digit hour/minute display (2026-07-24):</strong> both sides of the colon
+reserve two digit-widths always, with a single digit (1-9) sitting in the
+slot <strong>next to the colon</strong> and the other slot going dark — not a collapsed
+one-digit box, and not the reverse (blank next to the colon, digit at the
+outer edge, which is how minutes used to render and read inconsistently
+against the hour side). This is the physical clock's own firmware behavior
+(<code>renderAll()</code> in <code>main.cpp</code>), mirrored in the app and the HA card so all
+three read the same way. The "blank" slot is drawn as a dim, all-segments-off
+digit shape (not a truly empty gap) — a real UI bug where it briefly
+rendered as invisible empty space (both in the app's <code>SevenSegDigit</code> and the
+HA card's <code>digitsHTML</code>) made a single digit look like it was floating in
+unexplained empty space rather than sitting in a proper unlit LED slot.</p>
+<p>The app's clock face uses a <strong>shared 1.25x scale factor</strong> (digits, colon
+dots, day-column labels, and D/M/Y all scale together) and is wrapped in
+<code>IntrinsicWidth</code> + <code>Center</code> so the whole face sizes to its own content and
+centers in the card, rather than stretching to the card's full width (which
+is what happens if any piece inside it — e.g. the amber divider bar —
+"expands to fill" available space).</p>
 <h3 id="the-drift-warning-on-home">The drift warning on Home</h3>
 <p>Compares what the clock's RTC reports against universal time plus the clock's
 <em>own</em> timezone offset — not against the phone's clock. A clock deliberately
