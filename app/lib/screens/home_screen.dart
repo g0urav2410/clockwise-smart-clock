@@ -264,38 +264,49 @@ class _ClockTimeCardState extends State<_ClockTimeCard> {
               child: IntrinsicWidth(
                 child: Opacity(
                   opacity: online ? 1 : 0.35,
-                  child: Column(
-                    children: [
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.center,
-                        children: [
-                          SevenSegDowColumn(monSunIndex: monSunIndex, height: 82),
-                          const SizedBox(width: 10),
-                          SevenSegRow(hour12, height: 82),
-                          const SizedBox(width: 4),
-                          SevenSegColon(
-                            dotsOn: _colonOn && online,
-                            logoOn: online && (ctl.config?.logo ?? false),
-                            height: 82,
-                          ),
-                          const SizedBox(width: 4),
-                          SevenSegRow(minuteStr, height: 82),
-                        ],
-                      ),
-                      const SevenSegAmberBar(),
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          SevenSegLabeledGroup(value: dayStr, label: 'D'),
-                          const SizedBox(width: 14),
-                          SevenSegLabeledGroup(value: monthStr, label: 'M'),
-                          const SizedBox(width: 14),
-                          SevenSegLabeledGroup(value: yearStr, label: 'Y'),
-                        ],
-                      ),
-                    ],
-                  ),
+                  // One shared scale so every piece (digits, colon dots,
+                  // day-column labels, D/M/Y) grows together -- otherwise
+                  // bumping just the digit height leaves the fixed-pixel
+                  // bits (colon, labels) the old size, looking small next
+                  // to the now-bigger digits.
+                  child: Builder(builder: (context) {
+                    const scale = 1.25;
+                    const timeH = 82.0 * scale;
+                    const dateH = 34.0 * scale;
+                    return Column(
+                      children: [
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.center,
+                          children: [
+                            SevenSegDowColumn(monSunIndex: monSunIndex, scale: scale),
+                            const SizedBox(width: 12),
+                            SevenSegRow(hour12, height: timeH),
+                            const SizedBox(width: 5),
+                            SevenSegColon(
+                              dotsOn: _colonOn && online,
+                              logoOn: online && (ctl.config?.logo ?? false),
+                              height: timeH,
+                              scale: scale,
+                            ),
+                            const SizedBox(width: 5),
+                            SevenSegRow(minuteStr, height: timeH),
+                          ],
+                        ),
+                        const SevenSegAmberBar(),
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            SevenSegLabeledGroup(value: dayStr, label: 'D', height: dateH),
+                            const SizedBox(width: 17),
+                            SevenSegLabeledGroup(value: monthStr, label: 'M', height: dateH),
+                            const SizedBox(width: 17),
+                            SevenSegLabeledGroup(value: yearStr, label: 'Y', height: dateH),
+                          ],
+                        ),
+                      ],
+                    );
+                  }),
                 ),
               ),
             ),

@@ -107,20 +107,25 @@ class SevenSegColon extends StatelessWidget {
   final bool dotsOn;
   final bool logoOn;
   final double height;
-  const SevenSegColon({super.key, required this.dotsOn, this.logoOn = false, this.height = 84});
+  // Everything else here (dot sizes, gaps, width) is fixed-pixel, so it
+  // doesn't automatically get bigger just because `height` grows -- this
+  // scales those in step, so the whole colon column stays proportional
+  // instead of shrinking relative to taller digits next to it.
+  final double scale;
+  const SevenSegColon({super.key, required this.dotsOn, this.logoOn = false, this.height = 84, this.scale = 1.0});
 
   @override
   Widget build(BuildContext context) {
     return SizedBox(
-      width: 26,
+      width: 26 * scale,
       height: height,
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
           Container(
-            width: 9,
-            height: 9,
-            margin: const EdgeInsets.only(bottom: 10),
+            width: 9 * scale,
+            height: 9 * scale,
+            margin: EdgeInsets.only(bottom: 10 * scale),
             decoration: BoxDecoration(
               shape: BoxShape.circle,
               color: logoOn ? const Color(0xFFFF3B3B) : const Color(0xFF26282E),
@@ -130,7 +135,7 @@ class SevenSegColon extends StatelessWidget {
             ),
           ),
           _dot(dotsOn),
-          const SizedBox(height: 18),
+          SizedBox(height: 18 * scale),
           _dot(dotsOn),
         ],
       ),
@@ -138,8 +143,8 @@ class SevenSegColon extends StatelessWidget {
   }
 
   Widget _dot(bool on) => Container(
-        width: 10,
-        height: 10,
+        width: 10 * scale,
+        height: 10 * scale,
         decoration: BoxDecoration(
           shape: BoxShape.circle,
           color: _onColor.withValues(alpha: on ? 1 : 0.12),
@@ -157,7 +162,11 @@ class SevenSegDowColumn extends StatelessWidget {
   static const _days = ['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN'];
   final int monSunIndex;
   final double height;
-  const SevenSegDowColumn({super.key, required this.monSunIndex, this.height = 96});
+  // Label font is fixed-pixel, so (like SevenSegColon) it needs its own
+  // scale factor to grow along with taller digits rather than looking
+  // undersized next to them.
+  final double scale;
+  const SevenSegDowColumn({super.key, required this.monSunIndex, this.height = 96, this.scale = 1.0});
 
   @override
   Widget build(BuildContext context) {
@@ -171,12 +180,12 @@ class SevenSegDowColumn extends StatelessWidget {
       children: [
         for (var i = 0; i < _days.length; i++)
           Padding(
-            padding: const EdgeInsets.symmetric(vertical: 1.5),
+            padding: EdgeInsets.symmetric(vertical: 1.5 * scale),
             child: Text(
               _days[i],
               style: TextStyle(
                 fontFamily: 'monospace',
-                fontSize: 10,
+                fontSize: 10 * scale,
                 height: 1.0,
                 fontWeight: FontWeight.w700,
                 letterSpacing: 1.0,
