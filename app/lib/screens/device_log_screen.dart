@@ -35,25 +35,26 @@ bool _entersManualMode(String cmd) {
 // only in RAM for the current boot. Matches firmware/src/main.cpp's
 // runDebugCmd() exactly -- g/a/f call saveConfig(), w/u write the RTC
 // directly; everything else is session-only.
+// (syntax, description, example to fill in and tap Send).
 const _persistentCommands = [
-  ('a <on> <off>', 'WiFi-down notice timing, seconds'),
-  ('f <hz>', 'Set OE PWM frequency (100-40000)'),
-  ('g', 'Toggle logo LED'),
-  ('w', 'Set RTC to a known value'),
-  ('u <yr> <mo> <dd> <h24> <mn> <s>', 'Set RTC to an exact time'),
+  ('a <on> <off>', 'WiFi-down notice timing, seconds', 'a 3 3'),
+  ('f <hz>', 'Set OE PWM frequency (100-40000)', 'f3000'),
+  ('g', 'Toggle logo LED', 'g'),
+  ('w', 'Set RTC to a known value', 'w'),
+  ('u <yr> <mo> <dd> <h24> <mn> <s>', 'Set RTC to an exact time', 'u 2026 7 24 16 30 0'),
 ];
 
 const _temporaryCommands = [
-  ('s', 'NTP sync now'),
-  ('t', 'Read current RTC time'),
-  ('v', 'Read raw RTC registers'),
-  ('l', 'Toggle tick log (this session only)'),
-  ('r', 'Resume normal display (undoes manual mode)'),
-  ('<number>', 'Light one output (manual mode)'),
-  ('n / p', 'Step manual output forward/back'),
-  ('c <chip 0-6>', 'Light one chip (manual mode)'),
-  ('x', 'Clear manual display'),
-  ('+ / -', 'Nudge brightness (not saved -- resets on reboot)'),
+  ('s', 'NTP sync now', 's'),
+  ('t', 'Read current RTC time', 't'),
+  ('v', 'Read raw RTC registers', 'v'),
+  ('l', 'Toggle tick log (this session only)', 'l'),
+  ('r', 'Resume normal display (undoes manual mode)', 'r'),
+  ('<number>', 'Light one output (manual mode)', '42'),
+  ('n / p', 'Step manual output forward/back', 'n'),
+  ('c <chip 0-6>', 'Light one chip (manual mode)', 'c3'),
+  ('x', 'Clear manual display', 'x'),
+  ('+ / -', 'Nudge brightness (not saved -- resets on reboot)', '+'),
 ];
 
 /// A simple serial-monitor-style view of the clock's small in-RAM event log,
@@ -338,6 +339,11 @@ class _DeviceLogScreenState extends State<DeviceLogScreen> {
   void _showReference(BuildContext context, ClockColors c) {
     showModalBottomSheet(
       context: context,
+      // Default bottom sheets cap around half the screen height, which fought
+      // with the inner ConstrainedBox (asking for up to 60%) and cut the last
+      // few "Temporary" commands off with no way to reach them. This lets the
+      // sheet actually grow to fit.
+      isScrollControlled: true,
       builder: (ctx) => SafeArea(
         child: Padding(
           padding: const EdgeInsets.all(16),
@@ -353,7 +359,7 @@ class _DeviceLogScreenState extends State<DeviceLogScreen> {
                   style: TextStyle(fontSize: 11, color: c.muted)),
               const SizedBox(height: 10),
               ConstrainedBox(
-                constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.6),
+                constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.75),
                 child: SingleChildScrollView(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -361,12 +367,12 @@ class _DeviceLogScreenState extends State<DeviceLogScreen> {
                       Text('Persists (survives a reboot)',
                           style: TextStyle(fontSize: 12, color: c.accent, fontWeight: FontWeight.w600)),
                       const SizedBox(height: 4),
-                      for (final (cmd, desc) in _persistentCommands) _cmdRow(c, cmd, desc),
+                      for (final (cmd, desc, ex) in _persistentCommands) _cmdRow(ctx, c, cmd, desc, ex),
                       const SizedBox(height: 14),
                       Text('Temporary (this session/boot only)',
                           style: TextStyle(fontSize: 12, color: c.muted, fontWeight: FontWeight.w600)),
                       const SizedBox(height: 4),
-                      for (final (cmd, desc) in _temporaryCommands) _cmdRow(c, cmd, desc),
+                      for (final (cmd, desc, ex) in _temporaryCommands) _cmdRow(ctx, c, cmd, desc, ex),
                     ],
                   ),
                 ),
@@ -378,17 +384,36 @@ class _DeviceLogScreenState extends State<DeviceLogScreen> {
     );
   }
 
-  Widget _cmdRow(ClockColors c, String cmd, String desc) => Padding(
-        padding: const EdgeInsets.symmetric(vertical: 4),
-        child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          SizedBox(
-            width: 130,
-            child: Text(
-              (_isRiskyCmd(cmd.split(' ').first) ? '⚠ ' : '') + cmd,
-              style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+  // Tapping fills the example into the input and closes the sheet, rather
+  // than making you memorize/retype the syntax from the reference by hand.
+  Widget _cmdRow(BuildContext sheetCtx, ClockColors c, String cmd, String desc, String example) => InkWell(
+        onTap: () {
+          _cmdCtl.text = example;
+          _cmdCtl.selection = TextSelection.collapsed(offset: example.length);
+          Navigator.pop(sheetCtx);
+        },
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 6),
+          child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            SizedBox(
+              width: 130,
+              child: Text(
+                (_isRiskyCmd(cmd.split(' ').first) ? '⚠ ' : '') + cmd,
+                style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+              ),
             ),
-          ),
-          Expanded(child: Text(desc, style: TextStyle(fontSize: 12, color: c.muted))),
-        ]),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(desc, style: TextStyle(fontSize: 12, color: c.muted)),
+                  const SizedBox(height: 2),
+                  Text('e.g. $example',
+                      style: TextStyle(fontFamily: 'monospace', fontSize: 11, color: c.accent)),
+                ],
+              ),
+            ),
+          ]),
+        ),
       );
 }
