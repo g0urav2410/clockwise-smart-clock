@@ -61,7 +61,12 @@ class _SensorScreenState extends State<SensorScreen> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _pollLive();
       _loadConfig();
-      _poll = Timer.periodic(const Duration(seconds: 1), (_) => _pollLive());
+      // 300ms, not 1s: the sensor's own datasheet gives its internal refresh
+      // cycle as ~165ms, so that's the real ceiling on how often new data can
+      // even exist -- 300ms is close to that without over-polling, and the
+      // GET here is cheap (reads state the radar driver already parsed in the
+      // background, no UART round-trip per request).
+      _poll = Timer.periodic(const Duration(milliseconds: 300), (_) => _pollLive());
     });
   }
 
@@ -856,8 +861,13 @@ class _GateTuningCardState extends State<_GateTuningCard> {
   // so "is the signal above the line" is visible at a glance.
   Widget _thresholdRow(ClockColors c, String label, Color color,
       double? energy, double threshold, ValueChanged<double> onChanged) {
+    // +/- nudge a fixed 1 dB per tap -- for setting an exact value, the drag
+    // handle alone was too imprecise (the old round thumb is a fixed 12px
+    // circle regardless of how fine an adjustment you're trying to make).
+    void step(double delta) => onChanged((threshold + delta).clamp(0.0, _maxDb));
     return Row(children: [
       SizedBox(width: 34, child: Text(label, style: TextStyle(fontSize: 10, color: c.muted))),
+      if (_editMode) _stepButton(c, Icons.remove, () => step(-1)),
       Expanded(
         child: Stack(alignment: Alignment.center, children: [
           if (energy != null)
@@ -872,14 +882,16 @@ class _GateTuningCardState extends State<_GateTuningCard> {
             ),
           // The marker itself stays visible while just viewing -- it's useful
           // info (where's the threshold relative to the signal) -- only
-          // dragging it is gated on edit mode.
+          // dragging it is gated on edit mode. Thumb is a thin vertical line,
+          // not the default round dot -- much easier to line up precisely
+          // against the energy bar underneath it, and still fully draggable.
           IgnorePointer(
             ignoring: !_editMode,
             child: SliderTheme(
               data: SliderTheme.of(context).copyWith(
                 trackHeight: 1,
-                overlayShape: const RoundSliderOverlayShape(overlayRadius: 12),
-                thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
+                overlayShape: const RoundSliderOverlayShape(overlayRadius: 14),
+                thumbShape: const _LineThumbShape(),
                 activeTrackColor: Colors.transparent,
                 inactiveTrackColor: Colors.transparent,
                 thumbColor: color,
@@ -893,6 +905,7 @@ class _GateTuningCardState extends State<_GateTuningCard> {
           ),
         ]),
       ),
+      if (_editMode) _stepButton(c, Icons.add, () => step(1)),
       SizedBox(
         width: 34,
         child: Text('${threshold.round()}',
@@ -900,5 +913,51 @@ class _GateTuningCardState extends State<_GateTuningCard> {
             style: TextStyle(fontSize: 10, color: c.muted)),
       ),
     ]);
+  }
+
+  Widget _stepButton(ClockColors c, IconData icon, VoidCallback onTap) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(4),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 4),
+        child: Icon(icon, size: 14, color: c.accent),
+      ),
+    );
+  }
+}
+
+/// A thin vertical bar instead of the default round dot -- much easier to
+/// line up precisely against the energy bar it's overlaid on, since it marks
+/// an exact x-position rather than a ~12px-wide circle covering a range of
+/// them. Still a real slider thumb: fully draggable, just shaped differently.
+class _LineThumbShape extends SliderComponentShape {
+  const _LineThumbShape();
+  static const double width = 1.5, height = 20;
+
+  @override
+  Size getPreferredSize(bool isEnabled, bool isDiscrete) => const Size(width, height);
+
+  @override
+  void paint(
+    PaintingContext context,
+    Offset center, {
+    required Animation<double> activationAnimation,
+    required Animation<double> enableAnimation,
+    required bool isDiscrete,
+    required TextPainter labelPainter,
+    required RenderBox parentBox,
+    required SliderThemeData sliderTheme,
+    required TextDirection textDirection,
+    required double value,
+    required double textScaleFactor,
+    required Size sizeWithOverflow,
+  }) {
+    final canvas = context.canvas;
+    final paint = Paint()
+      ..color = sliderTheme.thumbColor ?? Colors.white
+      ..style = PaintingStyle.fill;
+    final rect = Rect.fromCenter(center: center, width: width, height: height);
+    canvas.drawRRect(RRect.fromRectAndRadius(rect, Radius.circular(width / 2)), paint);
   }
 }
