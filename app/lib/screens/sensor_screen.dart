@@ -144,6 +144,7 @@ class _SensorScreenState extends State<SensorScreen> {
                 if (mounted) showToast(context, 'Applied');
               },
               apiOf: () => _api(context),
+              busy: _sensorBusy,
             ),
           if (_cfg != null)
             _CalibrationCard(
@@ -157,6 +158,7 @@ class _SensorScreenState extends State<SensorScreen> {
               engineering: _cfg!.engineering,
               onEngineeringChanged: () => _loadConfig(),
               maxDistanceM: _cfg!.maxDistanceM,
+              busy: _sensorBusy,
             ),
           _SerialDebugCard(ctl: ctl),
         ],
@@ -320,7 +322,12 @@ class _ConfigCard extends StatefulWidget {
   final SensorConfig cfg;
   final VoidCallback onSaved;
   final ClockApi? Function() apiOf;
-  const _ConfigCard({required this.cfg, required this.onSaved, required this.apiOf});
+  // True while calibration/auto-gain is running elsewhere on the screen --
+  // the sensor is in config mode the whole time, so any of this card's own
+  // config-mode requests would just fail. Disable rather than let that happen
+  // silently/confusingly.
+  final bool busy;
+  const _ConfigCard({required this.cfg, required this.onSaved, required this.apiOf, this.busy = false});
   @override
   State<_ConfigCard> createState() => _ConfigCardState();
 }
@@ -420,17 +427,23 @@ class _ConfigCardState extends State<_ConfigCard> {
                 ),
           ],
           const SizedBox(height: 12),
+          if (widget.busy)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Text('Calibration/auto-gain running elsewhere on this screen — wait for it to finish first.',
+                  style: TextStyle(fontSize: 11, color: c.muted)),
+            ),
           Row(children: [
             Expanded(
               child: OutlinedButton(
-                onPressed: _busy ? null : () => _apply(save: false),
+                onPressed: (_busy || widget.busy) ? null : () => _apply(save: false),
                 child: const Text('Apply'),
               ),
             ),
             const SizedBox(width: 8),
             Expanded(
               child: FilledButton(
-                onPressed: _busy ? null : () => _apply(save: true),
+                onPressed: (_busy || widget.busy) ? null : () => _apply(save: true),
                 child: Text(_busy ? 'Working…' : 'Save to sensor'),
               ),
             ),
@@ -625,12 +638,17 @@ class _GateTuningCard extends StatefulWidget {
   final bool engineering;
   final VoidCallback onEngineeringChanged;
   final double maxDistanceM;
+  // True while calibration/auto-gain is running elsewhere on the screen --
+  // the sensor is in config mode the whole time, so any of this card's own
+  // config-mode requests (loading/saving thresholds) would just fail.
+  final bool busy;
   const _GateTuningCard({
     required this.apiOf,
     required this.liveOf,
     required this.engineering,
     required this.onEngineeringChanged,
     required this.maxDistanceM,
+    this.busy = false,
   });
   @override
   State<_GateTuningCard> createState() => _GateTuningCardState();
@@ -720,6 +738,12 @@ class _GateTuningCardState extends State<_GateTuningCard> {
           const SizedBox(height: 2),
           Text('Live signal for each ~0.7 m distance slice.',
               style: TextStyle(fontSize: 11, color: c.muted)),
+          if (widget.busy)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text('Calibration/auto-gain running elsewhere on this screen — wait for it to finish first.',
+                  style: TextStyle(fontSize: 11, color: c.muted)),
+            ),
           if (!loaded) ...[
             const SizedBox(height: 12),
             if (_error != null) ...[
@@ -727,7 +751,7 @@ class _GateTuningCardState extends State<_GateTuningCard> {
               const SizedBox(height: 8),
             ],
             FilledButton.icon(
-              onPressed: _loading ? null : _loadAndStream,
+              onPressed: (_loading || widget.busy) ? null : _loadAndStream,
               icon: _loading
                   ? const SizedBox(width: 15, height: 15, child: CircularProgressIndicator(strokeWidth: 2))
                   : const Icon(Icons.sensors, size: 16),
@@ -746,7 +770,7 @@ class _GateTuningCardState extends State<_GateTuningCard> {
               ),
               const SizedBox(width: 8),
               Text('Edit', style: TextStyle(fontSize: 11, color: c.muted)),
-              Switch(value: _editMode, onChanged: (v) => setState(() => _editMode = v)),
+              Switch(value: _editMode, onChanged: widget.busy ? null : (v) => setState(() => _editMode = v)),
             ]),
             const SizedBox(height: 8),
             for (int i = 0; i < 16; i++)
@@ -758,14 +782,14 @@ class _GateTuningCardState extends State<_GateTuningCard> {
               Row(children: [
                 Expanded(
                   child: OutlinedButton(
-                    onPressed: _loading ? null : _loadAndStream,
+                    onPressed: (_loading || widget.busy) ? null : _loadAndStream,
                     child: const Text('Reload'),
                   ),
                 ),
                 const SizedBox(width: 8),
                 Expanded(
                   child: FilledButton(
-                    onPressed: (_saving || !_anyDirty) ? null : _save,
+                    onPressed: (_saving || !_anyDirty || widget.busy) ? null : _save,
                     child: Text(_saving ? 'Saving…' : (_anyDirty ? 'Save to sensor' : 'Nothing to save')),
                   ),
                 ),
@@ -834,7 +858,7 @@ class _GateTuningCardState extends State<_GateTuningCard> {
             // only in edit mode -- can't dirty a gate while just viewing.
             if (_editMode && (dirty || saving))
               InkWell(
-                onTap: saving ? null : () => _saveGate(i),
+                onTap: (saving || widget.busy) ? null : () => _saveGate(i),
                 child: Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
                   child: saving
@@ -886,7 +910,7 @@ class _GateTuningCardState extends State<_GateTuningCard> {
           // not the default round dot -- much easier to line up precisely
           // against the energy bar underneath it, and still fully draggable.
           IgnorePointer(
-            ignoring: !_editMode,
+            ignoring: !_editMode || widget.busy,
             child: SliderTheme(
               data: SliderTheme.of(context).copyWith(
                 trackHeight: 1,
