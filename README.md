@@ -32,7 +32,10 @@ ESP 7-segment clock. Support for more boards is planned.
 - 🩺 **Device health & debug tools** — free memory/loop-rate/reset-cause in the
   app, an optional scheduled restart, and a small event log + debug console
   over WiFi (no USB cable needed).
-- 🔒 **Secured** — PIN-protected HTTP API, authenticated **OTA** updates.
+- 🔒 **Secured** — PIN-protected HTTP API, authenticated **OTA** updates that
+  verify the firmware's checksum and refuse a corrupted upload.
+- 💾 **Backup & restore** — save every setting, *including the sensor's 32
+  per-gate thresholds*, to a file and put it back in one tap.
 - 💡 Logo LED, physical reset button (WiFi reset / factory reset), and more.
 
 ---
@@ -101,10 +104,18 @@ pio run                 # build
 pio run -t upload       # flash over USB
 ```
 
+> **Disconnect the presence sensor before flashing over USB.** It shares the
+> ESP8266's only UART with the USB-serial chip, and once it's streaming it
+> garbles the uploader's handshake — the board enters its bootloader and then
+> times out. Pull the sensor's power (or just its **T** wire) and reconnect
+> afterwards. With the sensor attached, OTA is the only way to flash.
+
 After the first flash, connect to the **`Clockwise-Setup`** WiFi network the clock
 broadcasts and follow the setup page to join your WiFi and set an optional PIN.
 
-Later updates can go over the air (OTA) instead of USB — see the manual.
+Later updates go over the air (OTA) from the app, or with `curl` — see the
+manual. OTA verifies the firmware's MD5 and refuses a corrupted upload rather
+than installing it, so a bad transfer leaves the clock on its working build.
 
 ---
 

@@ -77,7 +77,13 @@ PIN) for OTA. With no PIN the API is open to anyone on the same WiFi.
 ## OTA firmware update (in-app, no browser)
 
 **Settings → Device → Choose firmware file (.bin)**, confirm, and the app
-uploads it to `http://<clock>/update`. The clock reboots into the new build.
+uploads it to `http://<clock>/update` with a progress bar. The clock reboots
+into the new build.
+
+The upload includes the firmware's **MD5** as a form field ahead of the file.
+The clock hashes what actually reached its flash and refuses to install a
+mismatch, replying `Update Failed (error 7)` and staying on the build it's
+already running — so a corrupted transfer can't leave the clock unbootable.
 
 ## Toolchain notes
 
@@ -133,7 +139,11 @@ lib/
 | `/api/config` | POST | partial config update |
 | `/api/name`   | POST | rename the device |
 | `/api/cmd`    | POST | `sync` / `reboot` |
-| `/update`     | POST | OTA firmware upload (multipart) |
+| `/update`     | POST | OTA firmware upload (multipart, `md5` field + file) |
+
+Errors: **401** wrong/missing PIN, **400** malformed body, **409** the sensor is
+mid-exchange (transient — the app retries), **504** the sensor isn't answering,
+**413** body too large.
 
 ## Dependencies
 

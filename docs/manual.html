@@ -876,7 +876,11 @@ also drives a persistent warning banner if it's ever left on.</p>
 </tr>
 <tr>
 <td><code>POST /api/sensor/calibrate</code></td>
-<td>auto-generate thresholds for the room</td>
+<td>start auto-generating thresholds for the room (returns instantly — see Calibrating below)</td>
+</tr>
+<tr>
+<td><code>GET /api/sensor/calibrate/progress</code></td>
+<td>live status of a run started above: <code>running</code>, <code>done</code>, <code>percent</code>, and once done <code>ok</code>/<code>interference</code></td>
 </tr>
 <tr>
 <td><code>POST /api/sensor/autogain</code></td>
@@ -887,10 +891,28 @@ also drives a persistent warning banner if it's ever left on.</p>
 <p>Gates are ~0.7 m distance slices, gate 0 nearest — but the sensor's own
 supported range tops out at <strong>10.0 m</strong> (the app clamps the max-distance slider
 there, and gate labels beyond it read "beyond 10.0m range" rather than a real
-number). Each gate has a motion threshold (moving targets) and a micro
-threshold (still / breathing). Presence-based auto-dim ("dim when empty") is
+number). Gate rows beyond the currently-configured max distance are shown
+dimmed in the app — the radar always measures its full physical range
+regardless of that setting, but only uses gates inside it when deciding
+moving/still/presence, so a dimmed gate's threshold has no effect right now.</p>
+<p>Each gate has a motion threshold (moving targets) and a micro threshold
+(still / breathing), both <strong>0–95 dB</strong> — matches the sensor's own documented
+parameter range exactly (both the "Per-gate thresholds (advanced)" sliders and
+the live-tuning meter's scale). Presence-based auto-dim ("dim when empty") is
 on the same screen. See the standalone
 <a href="https://github.com/g0urav2410/LD2402">LD2402</a> library for the protocol.</p>
+<p><strong>Quirk, now fixed:</strong> gate 15's micro/still threshold (the 16th and farthest
+gate, ~10.5m+) doesn't persist via the sensor's normal save command
+(confirmed bug in the LD2402's own firmware, v3.3.5) — reported to Hi-Link at
+https://ask.hlktech.net/questions/10010000000000503, who gave a workaround
+(set the value, read it back, set it again, then exit config mode without
+the normal save command) that's empirically verified to work across a real
+power cycle. Implemented as <code>LD2402::persistGate15MicroThresholdDb()</code>, used
+automatically whenever gate 15's micro threshold is saved — nothing special
+to do from the app; it just works like every other gate now. (Their
+explanation of <em>why</em> it works doesn't match the actual documented protocol,
+so treat the mechanism as an empirically-verified fix rather than a fully
+understood one.)</p>
 <p><strong>Per-gate tuning (Settings → Presence sensor)</strong> — one card handles both
 viewing and adjusting:</p>
 <ol>
@@ -919,14 +941,19 @@ and <strong>the room needs to stay clear of movement</strong> while it runs, or 
 may be reported as affected by interference (the app will say which ~0.7 m
 gate). If it stops before reaching 100%, retry once the room's quiet; a
 result stuck partway despite a quiet room can mean the sensor's UART link is
-unreliable — check the wiring.</p>
+unreliable — check the wiring. The app shows a live <code>Calibrating… N%</code> while it
+runs, and it no longer freezes the rest of the clock — the display keeps
+ticking, and other API calls (Home screen, Device log) keep working
+throughout. The one thing that does stay stale during a run is the sensor's
+own presence/moving/distance data, unavoidably — it's not streaming normal
+readings while it's in config mode calibrating.</p>
 <p><strong>Auto-gain</strong> corrects a saturated front-end (typically needed once, if the
 sensor was mounted somewhere reflective) and finishes in a few seconds.</p>
 <p>Neither one blocks the API any more. The web server is asynchronous and the
 sensor exchange runs in the firmware's main loop, so the clock keeps answering
 requests and keeps its display ticking throughout. A second request that needs
 the sensor while one is already in progress gets <strong><code>409 sensor busy</code></strong> — a
-&quot;try again shortly&quot;, not a failure.</p>
+"try again shortly", not a failure.</p>
 <hr>
 <h2 id="updating-firmware">Updating firmware</h2>
 <p>Easiest way is <strong>Settings → Device → Firmware update</strong> in the app: pick the
