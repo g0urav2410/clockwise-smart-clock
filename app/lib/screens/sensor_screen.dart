@@ -485,6 +485,42 @@ class _CalibrationCardState extends State<_CalibrationCard> {
   int _calPercent = 0;
   String? _result;
 
+  @override
+  void initState() {
+    super.initState();
+    // The card only tracks calibration it itself started -- reopening this
+    // screen (switching tabs, or the app being closed and reopened) creates
+    // a fresh widget with no memory of that, so a run already in progress
+    // (started here earlier, or from outside the app entirely) showed
+    // nothing at all. Check the clock's actual status on mount and resume
+    // showing/polling it if one's genuinely still running.
+    _resumeIfAlreadyRunning();
+  }
+
+  Future<void> _resumeIfAlreadyRunning() async {
+    final api = widget.apiOf();
+    if (api == null) return;
+    try {
+      final p = await api.calibrationProgress();
+      if (!mounted || !p.running) return;
+      widget.onBusyChanged?.call(true);
+      setState(() {
+        _calibrating = true;
+        _calPercent = p.percent;
+        _result = 'Calibrating… keep the room clear of movement — this can take up to two minutes.';
+      });
+      try {
+        await _pollUntilDone(api);
+      } finally {
+        widget.onBusyChanged?.call(false);
+        if (mounted) setState(() => _calibrating = false);
+      }
+    } catch (_) {
+      // Clock unreachable at mount time -- ignore; normal polling/buttons
+      // elsewhere on the screen will surface a real connectivity error.
+    }
+  }
+
   // Polls the clock's non-blocking calibration status every second until it
   // reports done -- the start call itself returns instantly (the run happens
   // on the clock's side, in its main loop, not inside that HTTP request), so
@@ -496,34 +532,41 @@ class _CalibrationCardState extends State<_CalibrationCard> {
     setState(() { _calibrating = true; _calPercent = 0; _result = 'Calibrating… keep the room clear of movement — this can take up to two minutes.'; });
     try {
       await api.startCalibration();
-      while (mounted) {
-        await Future.delayed(const Duration(seconds: 1));
-        final p = await api.calibrationProgress();
-        if (!mounted) return;
-        setState(() => _calPercent = p.percent);
-        if (!p.done) continue;
-        setState(() {
-          if (p.ok != true) {
-            _result = 'Stopped at ${p.percent}% — try again, or check the sensor is wired.';
-            return;
-          }
-          if (p.interference == true) {
-            final mask = p.interferenceGates ?? 0;
-            final gates = [for (var g = 0; g < 16; g++) if ((mask >> g) & 1 == 1) g];
-            final where = gates.isEmpty ? '' : ' (near ${gates.map(_gateRange).join(', ')})';
-            _result = 'Calibration complete, but detected movement in the room$where — '
-                'for best results, redo it with the room clear.';
-          } else {
-            _result = 'Calibration complete.';
-          }
-        });
-        break;
-      }
+      await _pollUntilDone(api);
     } catch (e) {
       if (mounted) setState(() => _result = 'Failed: $e');
     } finally {
       widget.onBusyChanged?.call(false);
       if (mounted) setState(() => _calibrating = false);
+    }
+  }
+
+  // Shared by both the button-initiated path and the on-mount resume path.
+  // Cleanup (onBusyChanged/_calibrating) is each caller's own responsibility
+  // via try/finally -- this just polls and updates _calPercent/_result.
+  Future<void> _pollUntilDone(ClockApi api) async {
+    while (mounted) {
+      await Future.delayed(const Duration(seconds: 1));
+      final p = await api.calibrationProgress();
+      if (!mounted) return;
+      setState(() => _calPercent = p.percent);
+      if (!p.done) continue;
+      setState(() {
+        if (p.ok != true) {
+          _result = 'Stopped at ${p.percent}% — try again, or check the sensor is wired.';
+          return;
+        }
+        if (p.interference == true) {
+          final mask = p.interferenceGates ?? 0;
+          final gates = [for (var g = 0; g < 16; g++) if ((mask >> g) & 1 == 1) g];
+          final where = gates.isEmpty ? '' : ' (near ${gates.map(_gateRange).join(', ')})';
+          _result = 'Calibration complete, but detected movement in the room$where — '
+              'for best results, redo it with the room clear.';
+        } else {
+          _result = 'Calibration complete.';
+        }
+      });
+      break;
     }
   }
 

@@ -2419,6 +2419,19 @@ void handleSerialDebug() {
         while (Serial.available() && drain-- > 0) radar.feedByte((uint8_t)Serial.read());
         return;
     }
+    // Same guard, different blind spot it closes: while calibration is
+    // running, the sensor is in config mode, so connected() correctly reads
+    // false (no normal streaming frames are arriving) -- but the sensor is
+    // still very much alive, actively exchanging calibration-progress bytes
+    // with the calRunning poll below, on this same UART. Those are protocol
+    // ACKs, not console input, and mustn't be fed to the streaming parser
+    // either (it doesn't understand config-mode framing) -- just leave the
+    // UART alone entirely; calRunning's own polling reads them directly.
+    // Without this, starting calibration then arming the debug console (or
+    // vice versa) let calibration's own ACK bytes get misread as typed
+    // commands -- e.g. a stray 's' forced a real NTP sync, 'n'/'p'/'x'/a
+    // digit dropped the clock into manual mode, entirely from sensor noise.
+    if (calRunning) return;
     int budget = 64;
     while (Serial.available() && budget-- > 0) {
         if (isDigit(Serial.peek())) {                       // number -> manual: light one output
