@@ -358,6 +358,19 @@ bool LD2402::readMicroThresholdDb(uint8_t gate, float &db, uint16_t timeoutMs) {
     return true;
 }
 
+bool LD2402::persistGate15MicroThresholdDb(float db) {
+    enableConfig(2500);
+    bool setOk = setMicroThresholdDb(15, db);
+    delay(200);   // settle time before reading the same address back -- an
+                  // immediate read consistently failed without this pause
+    float readBack = 0;
+    bool readOk = readMicroThresholdDb(15, readBack);
+    bool rewriteOk = setMicroThresholdDb(15, readOk ? readBack : db);
+    endConfig();   // deliberately no saveParameters() call -- that's what
+                   // Hi-Link's own workaround replaces for this one parameter
+    return setOk && readOk && rewriteOk;
+}
+
 bool LD2402::readPowerInterference(uint8_t &status, uint16_t timeoutMs) {
     uint32_t raw;
     if (!readParameterRaw(0x0005, raw, timeoutMs)) return false;
@@ -382,6 +395,24 @@ bool LD2402::calibrationProgress(uint8_t &percent, uint16_t timeoutMs) {
     if (!waitAck(0x000A, timeoutMs, extra, sizeof(extra), &n) || n < 2) return false;
     percent = extra[0]; // percentage fits in one byte (0-100), extra[1] is always 0
     return true;
+}
+
+bool LD2402::readCalibrationInterference(bool &hadInterference, uint16_t &gateMask, uint16_t timeoutMs) {
+    sendCommand(0x0014, nullptr, 0);
+    const uint16_t wantWord = 0x0014 + 0x0100;
+    unsigned long start = millis();
+    while ((uint16_t)(millis() - start) < timeoutMs) {
+        uint16_t gotWord, bodyLen;
+        uint16_t remaining = timeoutMs - (uint16_t)(millis() - start);
+        if (!readFrameBlocking(gotWord, _body, bodyLen, sizeof(_body), remaining)) return false;
+        if (gotWord != wantWord) continue; // stray frame, keep waiting
+        if (bodyLen < 4) return false;
+        uint16_t status = _body[0] | ((uint16_t)_body[1] << 8);
+        gateMask = _body[2] | ((uint16_t)_body[3] << 8);
+        hadInterference = (status != 0);
+        return true;
+    }
+    return false;
 }
 
 bool LD2402::saveParameters(uint16_t timeoutMs) {

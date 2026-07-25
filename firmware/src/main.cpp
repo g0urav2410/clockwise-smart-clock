@@ -1838,14 +1838,11 @@ void apiSensorConfigPost() {
         uint8_t i = 0;
         for (JsonVariant v : a) { if (i >= 16) break; wroteOk &= radar.setMotionThresholdDb(i++, v.as<float>()); }
     }
-    // Gate 15's micro threshold (sensor parameter 0x003F) is written apart
-    // from the other 15 -- confirmed via direct protocol-level testing (see
-    // the Hi-Link bug report in LEFTOFF.md) that the sensor's own firmware
-    // rejects the flash-save command whenever 0x003F was written in the same
-    // config session, even though the write itself succeeds live and every
-    // other parameter (including gate 15's own motion threshold) saves fine.
-    // Writing it in a separate session, after the real save below, keeps it
-    // applying live without dragging the other 31 values' save down with it.
+    // Gate 15's micro threshold (sensor parameter 0x003F) doesn't persist via
+    // the normal setMicroThresholdDb() + saveParameters() sequence -- see
+    // persistGate15MicroThresholdDb()'s own comment and the Hi-Link support
+    // ticket referenced in LEFTOFF.md. Written apart from the other 15 gates
+    // so it never blocks their save even in the rare case it fails.
     bool gate15MicroRequested = false;
     float gate15MicroValue = 0;
     if (doc["microThresholdDb"].is<JsonArray>()) {
@@ -1863,19 +1860,23 @@ void apiSensorConfigPost() {
     if (doc["save"] | false) saved = radar.saveParameters(8000);
     radar.endConfig();
 
-    bool gate15MicroWroteOk = true;
+    bool gate15MicroOk = true;
     if (gate15MicroRequested) {
-        radar.enableConfig(2500);
-        gate15MicroWroteOk = radar.setMicroThresholdDb(15, gate15MicroValue);
-        radar.endConfig();   // deliberately no save() here -- see comment above
-        wroteOk &= gate15MicroWroteOk;
+        if (doc["save"] | false) {
+            gate15MicroOk = radar.persistGate15MicroThresholdDb(gate15MicroValue);   // own config session
+        } else {
+            radar.enableConfig(2500);
+            gate15MicroOk = radar.setMicroThresholdDb(15, gate15MicroValue);
+            radar.endConfig();
+        }
+        wroteOk &= gate15MicroOk;
     }
 
     if (keys.length()) {
         String msg = "Sensor config changed: " + keys;
         if (doc["save"] | false) msg += saved ? " (saved to sensor)" : " (SAVE FAILED)";
         if (!wroteOk) msg += " -- write error";
-        if (gate15MicroRequested) msg += " -- gate 15 micro threshold applied live only (known sensor firmware limitation, does not persist to flash)";
+        if (gate15MicroRequested && !gate15MicroOk) msg += " -- gate 15 micro threshold write/persist failed";
         logAdd(msg);
     }
 
@@ -1911,14 +1912,11 @@ void apiSensorGatePost() {
     if (gate < 0 || gate > 15) {
         httpServer.send(400, "application/json", "{\"error\":\"gate must be 0-15\"}"); return;
     }
-    // Gate 15's micro threshold (sensor parameter 0x003F) is written apart
-    // from everything else and never included in the save call below -- see
-    // the matching comment in apiSensorConfigPost() / the Hi-Link bug report
-    // in LEFTOFF.md. Confirmed via direct protocol-level testing: the
-    // sensor's own firmware rejects the flash-save command whenever 0x003F
-    // was written in the same config session, even though the write itself
-    // succeeds live and every other parameter (including gate 15's own
-    // motion threshold) saves fine.
+    // Gate 15's micro threshold (sensor parameter 0x003F) doesn't persist via
+    // the normal setMicroThresholdDb() + saveParameters() sequence -- see
+    // persistGate15MicroThresholdDb()'s own comment and the Hi-Link support
+    // ticket referenced in LEFTOFF.md. Written apart from everything else so
+    // it never blocks the rest of this gate's save.
     bool isGate15Micro = (gate == 15) && doc["microThresholdDb"].is<float>();
     radar.enableConfig(2500);
     bool ok = true;
@@ -1935,15 +1933,18 @@ void apiSensorGatePost() {
     radar.endConfig();
 
     if (isGate15Micro) {
-        radar.enableConfig(2500);
-        ok &= radar.setMicroThresholdDb(15, doc["microThresholdDb"]);
-        radar.endConfig();   // deliberately no save() here -- see comment above
+        if (doc["save"] | false) {
+            ok &= radar.persistGate15MicroThresholdDb(doc["microThresholdDb"]);
+        } else {
+            radar.enableConfig(2500);
+            ok &= radar.setMicroThresholdDb(15, doc["microThresholdDb"]);
+            radar.endConfig();
+        }
     }
 
     String msg = "Gate " + String(gate) + " threshold changed";
     if (doc["save"] | false) msg += saved ? " (saved to sensor)" : " (SAVE FAILED)";
     if (!ok) msg += " -- write error";
-    if (isGate15Micro) msg += " -- gate 15 micro threshold applied live only (known sensor firmware limitation, does not persist to flash)";
     logAdd(msg);
 
     String out = String("{\"ok\":") + (ok ? "true" : "false") +

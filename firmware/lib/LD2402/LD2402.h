@@ -74,12 +74,33 @@ public:
     bool setMicroThresholdDb(uint8_t gate, float db, uint16_t timeoutMs = 1000);    // gate 0-15
     bool readMicroThresholdDb(uint8_t gate, float &db, uint16_t timeoutMs = 1000);
 
+    // Gate 15's micro threshold (parameter 0x003F) doesn't persist via the
+    // normal setMicroThresholdDb() + saveParameters() sequence -- confirmed
+    // via direct protocol-level testing (see the Hi-Link support ticket
+    // referenced in LEFTOFF.md). Hi-Link's own support team gave a workaround
+    // that empirically works (verified across a real power cycle), even
+    // though their explanation of *why* doesn't match what's actually
+    // documented: set the value, wait briefly, read it back, set it again,
+    // then exit config mode -- WITHOUT calling the normal save command.
+    // Self-contained: manages its own enableConfig()/endConfig().
+    bool persistGate15MicroThresholdDb(float db);
+
     // 0 = not run, 1 = clear, 2 = interference present
     bool readPowerInterference(uint8_t &status, uint16_t timeoutMs = 1000);
 
     // Auto threshold calibration. factor 1-20ish (module multiplies by 10 internally).
     bool startCalibration(uint8_t triggerFactor = 3, uint8_t holdFactor = 3, uint8_t microFactor = 3, uint16_t timeoutMs = 1000);
     bool calibrationProgress(uint8_t &percent, uint16_t timeoutMs = 1000); // 100 = done
+
+    // Whether the run that just finished detected human motion in the room
+    // while calibrating (the datasheet requires the room stay clear -- this is
+    // the module's own report of whether that held). Call once calibration
+    // reaches 100%. `gateMask` bit N set means interference was seen at gate N
+    // (~0.7m per gate, near to far). Not waitAck()-based: unlike every other
+    // command here, a non-zero status is a valid *result* (interference
+    // present), not a comms failure, so it can't share waitAck's status-means-
+    // failure handling without losing the gate mask it comes with.
+    bool readCalibrationInterference(bool &hadInterference, uint16_t &gateMask, uint16_t timeoutMs = 1000);
 
     bool saveParameters(uint16_t timeoutMs = 1000); // firmware >= 3.3.2
 

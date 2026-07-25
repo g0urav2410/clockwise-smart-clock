@@ -502,14 +502,18 @@ the live-tuning meter's scale). Presence-based auto-dim ("dim when empty") is
 on the same screen. See the standalone
 [LD2402](https://github.com/g0urav2410/LD2402) library for the protocol.
 
-**Known sensor limitation:** gate 15's micro/still threshold (the 16th and
-farthest gate, ~10.5m+) applies live but never persists to the sensor's own
-flash — a confirmed bug in the LD2402's own firmware (v3.3.5), reported to
-Hi-Link at https://ask.hlktech.net/questions/10010000000000503. Every other
-gate and threshold, including gate 15's own motion threshold, saves normally.
-The app/firmware work around it automatically (writes it separately, doesn't
-let it block the other 31 values' save) and the device log notes it
-explicitly when it happens.
+**Quirk, now fixed:** gate 15's micro/still threshold (the 16th and farthest
+gate, ~10.5m+) doesn't persist via the sensor's normal save command
+(confirmed bug in the LD2402's own firmware, v3.3.5) — reported to Hi-Link at
+https://ask.hlktech.net/questions/10010000000000503, who gave a workaround
+(set the value, read it back, set it again, then exit config mode without
+the normal save command) that's empirically verified to work across a real
+power cycle. Implemented as `LD2402::persistGate15MicroThresholdDb()`, used
+automatically whenever gate 15's micro threshold is saved — nothing special
+to do from the app; it just works like every other gate now. (Their
+explanation of *why* it works doesn't match the actual documented protocol,
+so treat the mechanism as an empirically-verified fix rather than a fully
+understood one.)
 
 **Per-gate tuning (Settings → Presence sensor)** — one card handles both
 viewing and adjusting:
