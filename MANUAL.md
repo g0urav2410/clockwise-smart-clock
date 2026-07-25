@@ -46,7 +46,15 @@ WiFi — no cloud, no account, no broker required.
 
 **The UART is the radar's alone — there is no serial command console.** The
 sensor's binary data would otherwise be misread as console commands (it blanked
-the display). USB *flashing* still works normally.
+the display).
+
+**USB flashing needs the sensor disconnected.** The sensor and the USB-serial
+chip both drive the same RX pin, and in engineering mode the sensor streams
+continuously (~775 bytes/s), which garbles the uploader's handshake — the board
+enters its bootloader and then times out waiting for a clean packet. Pull the
+sensor's power (or just its **T** wire) before flashing over USB and put it back
+afterwards. **With the sensor connected, OTA is the only way in** — so keep OTA
+working.
 
 Brightness is **only** ever changed by PWM on `PIN_OE`. Because OE is active
 low, the firmware writes `1023 - duty`: a larger duty means a brighter display.
@@ -324,7 +332,11 @@ Plain HTTP on port 80. If an API token is set, requests need Basic auth.
 | POST | `/api/cmd` | `{"cmd": "sync"}` or `{"cmd": "reboot"}` |
 | GET | `/api/log` | recent notable events (NTP, calibration, sensor recovery, config changes, boot) — see [Device log](#device-log--debug-console) |
 | POST | `/api/debugcmd` | `{"cmd": "s"}` — runs one debug-console command over HTTP, same set as the USB console |
-| POST | `/update` | OTA firmware upload |
+| POST | `/update` | OTA firmware upload — HTTP Basic auth (`admin` / PIN), optional `md5` field, see [Updating firmware](#updating-firmware) |
+
+Errors are uniform: **401** wrong or missing PIN, **400** malformed body, **409**
+the sensor is mid-exchange (retry shortly), **504** the sensor isn't answering
+at all, **413** body too large.
 
 `/api/state` returns:
 
@@ -420,7 +432,7 @@ closest useful equivalent, shown in **Settings → Device → Device health**:
 |---|---|
 | Free memory | RAM headroom. Steadily shrinking over days/weeks would mean a leak — a single reading swinging around minute to minute is normal and not the same thing. |
 | Memory fragmentation | How chopped-up the free RAM is, as a %. A live, noisy snapshot (bounces with whatever the clock is doing at that instant) — watch free memory over time instead if actually worried. |
-| Main loop rate | How many times/sec the firmware's main loop completes. The closest thing to "how busy is it" — drops while something's blocking (calibration, OTA, a slow config read), or under heavier HTTP request traffic. |
+| Main loop rate | How many times/sec the firmware's main loop completes. The closest thing to "how busy is it" — dips while the firmware is mid-exchange with the sensor (a settings read, a threshold save) or during an OTA. Serving HTTP no longer affects it: the web server is asynchronous. |
 | CPU speed | Fixed setting (80/160MHz), not a live load. |
 | Firmware storage used | Flash space the firmware occupies vs. what's left. |
 | Last reboot cause | Power-on, crash/watchdog, or a software restart (e.g. after OTA). |
@@ -555,20 +567,40 @@ readings while it's in config mode calibrating.
 **Auto-gain** corrects a saturated front-end (typically needed once, if the
 sensor was mounted somewhere reflective) and finishes in a few seconds.
 
+Neither one blocks the API any more. The web server is asynchronous and the
+sensor exchange runs in the firmware's main loop, so the clock keeps answering
+requests and keeps its display ticking throughout. A second request that needs
+the sensor while one is already in progress gets **`409 sensor busy`** — a
+"try again shortly", not a failure.
+
 ---
 
 ## Updating firmware
 
-Over the air, no cable:
+Easiest way is **Settings → Device → Firmware update** in the app: pick the
+`.bin` and it uploads with a progress bar.
+
+Over the air from a terminal, no cable:
 
 ```
 cd firmware_pio
 pio run
-curl -F "firmware=@.pio/build/d1_mini/firmware.bin" http://<clock-ip>/update
+M=$(md5sum .pio/build/d1_mini/firmware.bin | cut -d' ' -f1)
+curl -u "admin:<pin>" -F "md5=$M"      -F "image=@.pio/build/d1_mini/firmware.bin" http://<clock-ip>/update
 ```
 
-It reboots itself and comes back in about 15 seconds. If a PIN is set, add
-`-u admin:<pin>`. An interrupted upload leaves the old firmware intact.
+It reboots itself and comes back in about 15 seconds. Drop the `-u` if no PIN
+is set. An interrupted upload leaves the old firmware intact.
+
+**Send the `md5` field.** It must come *before* the file part. The clock hashes
+what actually reached its flash and refuses to install a mismatch, replying
+`Update Failed (error 7)` and staying on the firmware it's already running.
+Without it a corrupted transfer can be installed and leave the clock unbootable,
+recoverable only over USB — which, with the sensor connected, means unplugging
+the sensor first. The app always sends it.
+
+Note the file field is **`image`**; the app sends `firmware`. Either works — the
+server takes whichever file part it's given.
 
 ---
 

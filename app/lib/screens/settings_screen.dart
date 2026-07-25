@@ -1,10 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
+import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 import 'package:provider/provider.dart';
 import '../main.dart' show ClockApp;
+import '../services/clock_api.dart';
 import '../services/clock_controller.dart';
 import '../theme/app_theme.dart';
 import '../widgets/clock_card.dart';
@@ -259,6 +262,7 @@ class DevicePage extends StatelessWidget {
               }),
             ]),
           ),
+          const _BackupCard(),
           const _OtaCard(),
           const _DeviceHealthCard(),
           const _AutoRebootCard(),
@@ -314,6 +318,178 @@ class DevicePage extends StatelessWidget {
 /// In-app OTA — picks a .bin and POSTs it to the firmware's /update endpoint.
 /// No browser involved. Uses Basic auth when the clock has a PIN set, matching
 /// `httpUpdater.setup(&httpServer, "/update", "admin", cfg.apiToken)`.
+/// Saves every clock setting to a .json file, and puts one back.
+///
+/// Both halves are just the existing config endpoints: the clock already
+/// reports all its settings as one object and already accepts that object back.
+/// Verified as an exact round trip against the real clock -- backed up, changed
+/// settings deliberately, restored, and every field matched.
+///
+/// Covers the sensor too: its range/delay settings and all 32 per-gate
+/// thresholds. Those live in the sensor's own flash rather than the clock's,
+/// and are the slowest thing here to rebuild by hand -- a calibration run with
+/// someone in the room can wreck a careful tuning in seconds.
+///
+/// What it does NOT cover, deliberately: WiFi credentials and the API PIN,
+/// which the clock never includes in /api/config, so a backup file is safe to
+/// keep or share.
+class _BackupCard extends StatefulWidget {
+  const _BackupCard();
+
+  @override
+  State<_BackupCard> createState() => _BackupCardState();
+}
+
+class _BackupCardState extends State<_BackupCard> {
+  bool _busy = false;
+  String? _status;
+
+  ClockApi? _api() {
+    final ctl = context.read<ClockController>();
+    if (!ctl.hasDevice) return null;
+    return ClockApi(ctl.current!.host, pin: ctl.current!.pin);
+  }
+
+  Future<void> _backup() async {
+    final api = _api();
+    if (api == null) return;
+    // Read the name before any await -- context isn't safe to touch after one.
+    final name = context.read<ClockController>().current!.name
+        .replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
+    setState(() { _busy = true; _status = null; });
+    try {
+      final cfg = await api.configRaw();
+      // The sensor half is best-effort: it may be mid-calibration (409) or
+      // simply unplugged, and that must not cost you the clock settings too.
+      Map<String, dynamic>? sensor, thresholds;
+      String note = '';
+      try {
+        sensor = await api.sensorConfigRaw();
+        thresholds = await api.sensorThresholdsRaw();
+      } catch (_) {
+        note = ' (sensor unavailable — clock settings only)';
+      }
+      final backup = <String, dynamic>{
+        'clockwiseBackup': 1,
+        'savedAt': DateTime.now().toIso8601String(),
+        'config': cfg,
+        if (sensor != null) 'sensor': sensor,
+        if (thresholds != null) 'thresholds': thresholds,
+      };
+      // Pretty-printed: a backup is something a person may well open, read, or
+      // hand-edit before restoring.
+      final text = const JsonEncoder.withIndent('  ').convert(backup);
+      final stamp = DateTime.now().toIso8601String().substring(0, 10);
+      final loc = await getSaveLocation(suggestedName: '$name-$stamp.json');
+      if (loc == null) { setState(() => _busy = false); return; }
+      final data = Uint8List.fromList(utf8.encode(text));
+      await XFile.fromData(data, mimeType: 'application/json').saveTo(loc.path);
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _status = 'Saved ${cfg.length} clock settings'
+              '${thresholds != null ? ' + sensor tuning' : ''}.$note';
+        });
+      }
+    } catch (e) {
+      if (mounted) setState(() { _busy = false; _status = 'Backup failed: $e'; });
+    }
+  }
+
+  Future<void> _restore() async {
+    final api = _api();
+    if (api == null) return;
+    final file = await openFile(acceptedTypeGroups: [
+      const XTypeGroup(label: 'backup', extensions: ['json']),
+    ]);
+    if (file == null) return;
+    if (!mounted) return;
+    setState(() { _busy = true; _status = null; });
+    try {
+      final parsed = jsonDecode(await file.readAsString());
+      if (parsed is! Map<String, dynamic>) throw 'not a settings file';
+      // Accept a bare /api/config object too, not just the wrapped form -- that
+      // is exactly what the clock itself returns, so anything someone saved by
+      // hand from the API still restores.
+      final isWrapped = parsed.containsKey('config');
+      final cfg = isWrapped ? (parsed['config'] as Map).cast<String, dynamic>() : parsed;
+      await api.setConfig(cfg);
+      var msg = 'Restored ${cfg.length} clock settings';
+
+      if (isWrapped) {
+        final sensor = parsed['sensor'] as Map?;
+        final th = parsed['thresholds'] as Map?;
+        // Sent as one write with save:true -- the clock commits all 32
+        // thresholds to the sensor's flash in a single session (~6s) rather
+        // than 32 separate round-trips.
+        final patch = <String, dynamic>{
+          if (sensor?['maxDistanceM'] != null) 'maxDistanceM': sensor!['maxDistanceM'],
+          if (sensor?['disappearDelaySec'] != null) 'disappearDelaySec': sensor!['disappearDelaySec'],
+          if (th?['motionThresholdDb'] != null) 'motionThresholdDb': th!['motionThresholdDb'],
+          if (th?['microThresholdDb'] != null) 'microThresholdDb': th!['microThresholdDb'],
+        };
+        if (patch.isNotEmpty) {
+          setState(() => _status = 'Restoring sensor tuning…');
+          final r = await api.setSensorConfig(patch, save: true);
+          msg += r.saved ? ' + sensor tuning' : ' (sensor tuning FAILED to save)';
+        }
+      }
+
+      if (mounted) {
+        setState(() { _busy = false; _status = '$msg.'; });
+        showToast(context, 'Settings restored');
+      }
+    } catch (e) {
+      if (mounted) setState(() { _busy = false; _status = 'Restore failed: $e'; });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = Theme.of(context).extension<ClockColors>()!;
+    final ctl = context.watch<ClockController>();
+    final can = ctl.isConnected && !_busy;
+    return GlassCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('Backup & restore', style: TextStyle(fontSize: 14, color: c.title)),
+          const SizedBox(height: 4),
+          Text('Save every setting to a file, or put a saved one back. '
+              'WiFi details and the PIN are not included.',
+              style: TextStyle(fontSize: 11, color: c.muted)),
+          const SizedBox(height: 10),
+          Row(children: [
+            Expanded(
+              child: OutlinedButton.icon(
+                onPressed: can ? _backup : null,
+                icon: const Icon(Icons.download_outlined, size: 18),
+                label: const Text('Back up'),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: OutlinedButton.icon(
+                onPressed: can ? _restore : null,
+                icon: const Icon(Icons.upload_outlined, size: 18),
+                label: const Text('Restore'),
+              ),
+            ),
+          ]),
+          if (_busy) ...[
+            const SizedBox(height: 10),
+            const LinearProgressIndicator(minHeight: 3),
+          ],
+          if (_status != null) ...[
+            const SizedBox(height: 8),
+            Text(_status!, style: TextStyle(fontSize: 11, color: c.muted)),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
 class _OtaCard extends StatefulWidget {
   const _OtaCard();
   @override
@@ -400,7 +576,17 @@ class _OtaCardState extends State<_OtaCard> {
       // and reading as a hang. Streaming it in chunks is the only way to report
       // progress at all.
       const boundary = '----ajantaClockFirmwareBoundary';
+      // The firmware's MD5, sent as a field ahead of the file. The clock checks
+      // what actually reached its flash against this and refuses to install a
+      // mismatch, so a corrupted upload fails safely instead of leaving a clock
+      // that boots to garbage -- which happened once, and needed a USB cable to
+      // recover. Must come BEFORE the file part: the clock reads it when the
+      // first file chunk arrives.
+      final md5Hex = md5.convert(bytes).toString();
       final head = utf8.encode('--$boundary\r\n'
+          'Content-Disposition: form-data; name="md5"\r\n\r\n'
+          '$md5Hex\r\n'
+          '--$boundary\r\n'
           'Content-Disposition: form-data; name="firmware"; '
           'filename="${file.name}"\r\n'
           'Content-Type: application/octet-stream\r\n\r\n');

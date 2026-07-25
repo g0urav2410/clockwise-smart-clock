@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:provider/provider.dart';
 import '../services/clock_api.dart';
 import '../services/clock_controller.dart';
@@ -42,6 +43,9 @@ class _SensorScreenState extends State<SensorScreen> {
   SensorConfig? _cfg;
   bool _cfgLoading = false;
   String? _cfgError;
+  // Distinct from _cfgError: the clock answered 409 "sensor busy", so this is
+  // a wait, not a failure. Drives a calm message and a retry loop.
+  bool _cfgBusy = false;
   // Paused while calibration/auto-gain is running -- both hold the sensor's
   // UART for many seconds, and the ESP8266 web server only handles one
   // request at a time, so once-a-second polling underneath a 20s+ blocking
@@ -61,12 +65,15 @@ class _SensorScreenState extends State<SensorScreen> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _pollLive();
       _loadConfig();
-      // 300ms, not 1s: the sensor's own datasheet gives its internal refresh
+      _loadPollRate();
+      // Default 300ms: the sensor's own datasheet gives its internal refresh
       // cycle as ~165ms, so that's the real ceiling on how often new data can
       // even exist -- 300ms is close to that without over-polling, and the
       // GET here is cheap (reads state the radar driver already parsed in the
-      // background, no UART round-trip per request).
-      _poll = Timer.periodic(const Duration(milliseconds: 300), (_) => _pollLive());
+      // background, no UART round-trip per request). Adjustable below, because
+      // fast polling makes the readings visibly restless when you just want to
+      // watch them, and costs battery and WiFi for no benefit when idle.
+      _restartPolling();
     });
   }
 
@@ -74,6 +81,27 @@ class _SensorScreenState extends State<SensorScreen> {
   void dispose() {
     _poll?.cancel();
     super.dispose();
+  }
+
+  static const _kPollKey = 'sensorPollMs';
+  int _pollMs = 300;
+
+  Future<void> _loadPollRate() async {
+    final p = await SharedPreferences.getInstance();
+    final v = p.getInt(_kPollKey);
+    if (v != null && mounted && v != _pollMs) setState(() => _pollMs = v);
+    _restartPolling();
+  }
+
+  Future<void> _setPollRate(int ms) async {
+    setState(() => _pollMs = ms);
+    _restartPolling();
+    (await SharedPreferences.getInstance()).setInt(_kPollKey, ms);
+  }
+
+  void _restartPolling() {
+    _poll?.cancel();
+    _poll = Timer.periodic(Duration(milliseconds: _pollMs), (_) => _pollLive());
   }
 
   Future<void> _pollLive() async {
@@ -88,13 +116,28 @@ class _SensorScreenState extends State<SensorScreen> {
     }
   }
 
-  Future<void> _loadConfig() async {
+  // quiet: this is the busy-retry calling itself, so leave the "Sensor busy"
+  // card exactly as it is. Flipping back to the loading spinner on every retry
+  // made the card swap busy -> spinner -> busy every two seconds, which reads
+  // as the screen flashing.
+  Future<void> _loadConfig({bool quiet = false}) async {
     final api = _api(context);
     if (api == null) return;
-    setState(() { _cfgLoading = true; _cfgError = null; });
+    if (!quiet) setState(() { _cfgLoading = true; _cfgError = null; _cfgBusy = false; });
     try {
       final c = await api.sensorConfig();
-      if (mounted) setState(() { _cfg = c; _cfgLoading = false; });
+      if (mounted) setState(() { _cfg = c; _cfgLoading = false; _cfgBusy = false; });
+    } on ClockBusyException {
+      // Not a failure: the clock is mid-exchange with the sensor, which a
+      // calibration run holds for up to two minutes. Say so plainly and keep
+      // trying, rather than showing a red error for something that will fix
+      // itself. Reopening this screen mid-calibration used to land here and
+      // report "could not load sensor settings", which read as the sensor
+      // having gone missing.
+      if (!mounted) return;
+      setState(() { _cfgBusy = true; _cfgLoading = false; _cfgError = null; });
+      await Future.delayed(const Duration(seconds: 2));
+      if (mounted && _cfgBusy) _loadConfig(quiet: true);
     } catch (e) {
       if (mounted) setState(() { _cfgError = '$e'; _cfgLoading = false; });
     }
@@ -117,7 +160,12 @@ class _SensorScreenState extends State<SensorScreen> {
       body: ListView(
         padding: const EdgeInsets.all(14),
         children: [
-          _LiveCard(live: _live),
+          _LiveCard(
+            live: _live,
+            busy: _sensorBusy || _cfgBusy,
+            pollMs: _pollMs,
+            onPollMs: _setPollRate,
+          ),
           _DimOverlayCard(dimActive: ctl.state?.presenceDimActive, ctl: ctl),
           if (_cfgLoading)
             const GlassCard(
@@ -125,6 +173,22 @@ class _SensorScreenState extends State<SensorScreen> {
                 padding: EdgeInsets.symmetric(vertical: 8),
                 child: Center(child: CircularProgressIndicator()),
               ),
+            )
+          else if (_cfgBusy)
+            GlassCard(
+              child: Row(children: [
+                const SizedBox(
+                  width: 16, height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    'Sensor busy — settings will load when it\'s free.',
+                    style: TextStyle(fontSize: 12, color: c.muted),
+                  ),
+                ),
+              ]),
             )
           else if (_cfgError != null)
             GlassCard(
@@ -146,11 +210,17 @@ class _SensorScreenState extends State<SensorScreen> {
               apiOf: () => _api(context),
               busy: _sensorBusy,
             ),
-          if (_cfg != null)
-            _CalibrationCard(
-              apiOf: () => _api(context),
-              onBusyChanged: (busy) => setState(() => _sensorBusy = busy),
-            ),
+          // Deliberately NOT gated on _cfg, unlike the cards around it. This
+          // card needs nothing from the settings read, and it owns the
+          // "resume a calibration already in progress" check -- which only
+          // runs when the card is built. Hiding it whenever settings failed
+          // meant that reopening this screen mid-calibration, the one moment
+          // the settings read is guaranteed to be refused, was exactly when
+          // resume could never happen.
+          _CalibrationCard(
+            apiOf: () => _api(context),
+            onBusyChanged: (busy) => setState(() => _sensorBusy = busy),
+          ),
           if (_cfg != null)
             _GateTuningCard(
               apiOf: () => _api(context),
@@ -169,7 +239,15 @@ class _SensorScreenState extends State<SensorScreen> {
 
 class _LiveCard extends StatelessWidget {
   final SensorState? live;
-  const _LiveCard({required this.live});
+  // The sensor stops its normal stream while it's in config mode, so
+  // connected() reads false for the whole of a calibration run even though it
+  // is very much alive and talking. Reporting "Not detected" there looked like
+  // the sensor had been unplugged at the worst possible moment.
+  final bool busy;
+  final int pollMs;
+  final ValueChanged<int> onPollMs;
+  const _LiveCard({required this.live, this.busy = false,
+      required this.pollMs, required this.onPollMs});
 
   @override
   Widget build(BuildContext context) {
@@ -185,26 +263,59 @@ class _LiveCard extends StatelessWidget {
             Icon(Icons.circle, size: 9,
                 color: l?.connected == true ? c.presence : c.muted),
             const SizedBox(width: 5),
-            Text(l?.connected == true ? 'Connected' : 'Not detected',
+            Text(l?.connected == true
+                    ? 'Connected'
+                    : busy ? 'Busy — sensor paused' : 'Not detected',
                 style: TextStyle(fontSize: 11, color: c.muted)),
           ]),
           const SizedBox(height: 10),
           if (l == null)
             Text('Waiting for a reading…', style: TextStyle(color: c.muted))
           else ...[
+            // Both pills are always present, and the second is greyed rather
+            // than removed when nobody's there. Adding and removing it instead
+            // re-laid the row out on every reading -- and with polling several
+            // times a second and presence naturally flickering at the edge of
+            // detection, that made the whole card visibly jump.
             Row(children: [
               _Pill(label: l.presence ? 'Presence' : 'Empty',
                   on: l.presence, c: c),
               const SizedBox(width: 8),
-              if (l.presence)
-                _Pill(label: l.moving ? 'Moving' : (l.still ? 'Still' : '—'),
-                    on: true, c: c),
+              _Pill(label: !l.presence ? '—' : (l.moving ? 'Moving' : (l.still ? 'Still' : '—')),
+                  on: l.presence, c: c),
             ]),
             const SizedBox(height: 10),
             Text('Distance', style: TextStyle(fontSize: 12, color: c.muted)),
-            Text(l.presence ? '${(l.distanceCm / 100).toStringAsFixed(2)} m' : '—',
-                style: TextStyle(fontSize: 22, color: c.title, fontWeight: FontWeight.w600)),
+            // Fixed height for the same reason: the value swaps to an em-dash
+            // whenever presence drops, and letting the line resize with it
+            // shifted everything below.
+            SizedBox(
+              height: 28,
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Text(l.presence ? '${(l.distanceCm / 100).toStringAsFixed(2)} m' : '—',
+                    style: TextStyle(fontSize: 22, color: c.title, fontWeight: FontWeight.w600)),
+              ),
+            ),
           ],
+          const SizedBox(height: 10),
+          Row(children: [
+            Text('Update rate', style: TextStyle(fontSize: 11, color: c.muted)),
+            const Spacer(),
+            DropdownButton<int>(
+              value: pollMs,
+              isDense: true,
+              underline: const SizedBox.shrink(),
+              style: TextStyle(fontSize: 12, color: c.title),
+              items: const [
+                DropdownMenuItem(value: 300, child: Text('Fast (0.3s)')),
+                DropdownMenuItem(value: 500, child: Text('0.5s')),
+                DropdownMenuItem(value: 1000, child: Text('1s')),
+                DropdownMenuItem(value: 2000, child: Text('Slow (2s)')),
+              ],
+              onChanged: (v) { if (v != null) onPollMs(v); },
+            ),
+          ]),
         ],
       ),
     );

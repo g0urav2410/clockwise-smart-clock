@@ -45,13 +45,21 @@
 #include <LittleFS.h>
 #include <ArduinoJson.h>
 #include <PubSubClient.h>
-#include <ESP8266WebServer.h>
-#include <ESP8266HTTPUpdateServer.h>
+// The asynchronous web server (ESPHome's fork -- see platformio.ini). Replaces
+// ESP8266WebServer, which served one request at a time from inside the same
+// loop() that drives the display, MQTT and the radar UART, so any slow request
+// froze the whole clock. Everything HTTP now runs on this one server, including
+// the first-time setup portal -- ESP8266WebServer is gone from the firmware
+// entirely (the two can't even be included together: their HTTP_* constants
+// collide).
+#include <ESPAsyncWebServer.h>
 #include <ESP8266mDNS.h>
 #include <ESP8266HTTPClient.h>
+#include <base64.h>
 #include "LD2402.h"
 
-#define FW_VERSION "0.2.0"
+
+#define FW_VERSION "0.3.0"   // 0.3.0: web server moved to ESPAsyncWebServer
 
 // WiFi credentials live in cfg.json now, set by the custom setup portal
 // (runSetupPortal). The ESP SDK also keeps its own copy in a separate flash
@@ -309,8 +317,15 @@ void saveConfig() {
 
 WiFiClient espClient;
 PubSubClient mqtt(espClient);
-ESP8266WebServer httpServer(80);
-ESP8266HTTPUpdateServer httpUpdater;
+AsyncWebServer httpServer(80);
+// Deferred restart, honoured near the end of loop(). Async handlers must never
+// call ESP.restart() themselves: they run from inside the TCP stack, before the
+// response has actually gone out on the wire, so restarting there kills the
+// connection mid-reply and the client sees a failure for an action that
+// succeeded. Both /api/cmd {"cmd":"reboot"} and the OTA handler set this
+// instead, which restarts a moment later from the main loop.
+unsigned long rebootAtMs = 0;
+void scheduleReboot(unsigned long inMs = 400) { rebootAtMs = millis() + inMs; }
 String lastSyncStr = "Never";
 String mdnsHost;
 
@@ -433,6 +448,94 @@ unsigned long calStartMs = 0;   // 120s backstop, see apiSensorCalibratePost's c
 bool calGotInterference = false;
 bool calInterference = false;
 uint16_t calInterferenceGates = 0;
+
+// ── the radar UART is a single shared resource; this is the lock on it ──
+//
+// The ESP8266 has no preemptive threads, but that is NOT the same as "nothing
+// can interleave". The async web server's callbacks fire from the TCP stack,
+// which gets control at every yield() -- and the radar driver's blocking
+// command/ACK reads (readFrameBlocking, used by everything inside an
+// enableConfig()/endConfig() bracket) yield() deliberately while they wait.
+// So an incoming HTTP request genuinely CAN start its own radar exchange in
+// the middle of one already in flight, and both then read each other's reply
+// bytes off the same UART. With the old one-request-at-a-time server this was
+// impossible; with the async server it is the main new hazard, which is why
+// this guard is part of the migration rather than a later hardening pass.
+//
+// A plain bool is enough -- no atomics needed -- precisely because there are
+// no real threads: the check-and-set below has no yield() between the read and
+// the write, so nothing can slip in between. The RAII wrapper is what
+// guarantees that structurally, and guarantees the release on every exit path.
+//
+// Only paths that do a UART request/response exchange need this. The cached
+// getters (presence(), connected(), read(), bytesReceived(), lastByteMs()) are
+// plain field reads of state the streaming parser already filled in -- they
+// touch no serial and need no lock.
+volatile bool radarBusy = false;
+
+struct RadarLock {
+    bool acquired;
+    RadarLock() : acquired(!radarBusy) { if (acquired) radarBusy = true; }
+    ~RadarLock() { if (acquired) radarBusy = false; }
+    RadarLock(const RadarLock &) = delete;
+    RadarLock &operator=(const RadarLock &) = delete;
+};
+
+// ── deferred sensor work: handlers park a job, loop() performs it ──
+//
+// A request handler on the async server runs inside the TCP stack's own
+// context, and the hard rule there is that it must return promptly. Talking to
+// the radar does not: entering config mode alone can take 2.5s, reading all 32
+// thresholds is 32 round-trips, a bulk save measures ~6.2s -- and the driver
+// yield()s throughout those waits, which is not something a handler may do.
+//
+// Doing it anyway does not merely feel slow, it breaks the device. Measured on
+// the real clock with the sensor connected: the main loop fell from ~19,000
+// iterations/second to 1, /api/sensor/config never answered at all, and the app
+// reported "cannot load sensor settings". The same rule, broken the same way,
+// reset the board outright when the setup portal scanned for WiFi networks.
+//
+// So the exchange goes back where it always used to live -- loop(), which is
+// allowed to take its time. The handler records what was asked and parks the
+// request; loop() does the work and sends the reply. Externally nothing
+// changes: the client waits for its response exactly as before. What changes is
+// that the web server keeps answering everything else while it waits.
+//
+// (This does still pause the display for the length of one exchange, same as
+// before the migration -- making the driver itself non-blocking is a separate
+// job. Calibration, the long one at up to two minutes, is already polled and
+// doesn't pause anything.)
+struct RadarJob {
+    enum Kind : uint8_t { NONE, CONFIG_GET, THRESHOLDS_GET, CONFIG_POST, GATE_POST, AUTOGAIN, CALIBRATE };
+    Kind kind = NONE;
+    // Nulled by the disconnect callback if the client gives up while queued or
+    // mid-exchange -- the server frees the request there, so this must be
+    // re-checked before replying rather than trusting a saved pointer.
+    AsyncWebServerRequest *req = nullptr;
+    JsonDocument params;                  // POST body, for the jobs that take one
+};
+RadarJob radarJob;
+
+void apiSensorBusy(AsyncWebServerRequest *request);   // defined with the other API helpers
+
+// Returns false (and has already answered 409) if the radar is unavailable.
+static bool startRadarJob(AsyncWebServerRequest *request, RadarJob::Kind kind,
+                          JsonDocument *params = nullptr) {
+    if (radarJob.kind != RadarJob::NONE || radarBusy) { apiSensorBusy(request); return false; }
+    radarJob.kind = kind;
+    radarJob.req  = request;
+    if (params) radarJob.params.set(*params); else radarJob.params.clear();
+    request->onDisconnect([]() { radarJob.req = nullptr; });
+    // The server gives every new connection a 3-second "no data received"
+    // timeout and only clears it when a response goes out (WebServer.cpp sets
+    // it, AsyncWebServerRequest::send clears it). A parked request has no
+    // response yet, so without this the connection is closed out from under a
+    // job that takes longer than 3s -- which a bulk threshold save always does.
+    // Seen exactly that: the save completed and was logged, but the reply had
+    // nowhere to go and the client saw an empty response after 3.4s.
+    if (request->client()) request->client()->setRxTimeout(0);
+    return true;
+}
 // The once-a-second tick log. Only ever prints when cfg.serialDebug is on
 // (the console mode) -- in sensor mode the UART's TX must stay quiet (it's the
 // sensor's RX). Defaults true so debug mode shows ticks immediately; 'l'
@@ -1113,8 +1216,13 @@ function lk(){return '<svg class="lk" viewBox="0 0 24 24" fill="none" stroke="cu
 function bars(n){return '<span class="bars s'+n+'"><i></i><i></i><i></i><i></i></span>'}
 function skel(){ls.innerHTML='';for(var i=0;i<4;i++)ls.insertAdjacentHTML('beforeend','<div class="sk"><span class="bars"><i></i><i></i><i></i><i></i></span><span class="b" style="max-width:'+[70,52,60,44][i]+'%"></span></div>')}
 function esc(s){return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
-function scan(){rs.classList.add('sp');ll.textContent='Scanning...';pp.classList.remove('op');go.disabled=true;gt.textContent='Select a network';er.style.display='none';skel();
-fetch('/scan').then(function(r){return r.json()}).then(render).catch(function(){ll.textContent='Scan failed - tap rescan'})}
+function scan(){rs.classList.add('sp');ll.textContent='Scanning...';pp.classList.remove('op');go.disabled=true;gt.textContent='Select a network';er.style.display='none';skel();sp(0)}
+/* The clock scans in the background and answers {"scanning":true} until it has
+   results, so this asks again rather than holding one request open. */
+function sp(n){if(n>25){rs.classList.remove('sp');ll.textContent='Scan failed - tap rescan';return}
+fetch('/scan').then(function(r){return r.json()}).then(function(j){
+if(j&&j.scanning){setTimeout(function(){sp(n+1)},700);return}
+render(j)}).catch(function(){setTimeout(function(){sp(n+1)},700)})}
 function render(nets){rs.classList.remove('sp');ls.innerHTML='';
 if(!nets.length){ll.textContent='No networks found';return}
 ll.textContent='Networks nearby';
@@ -1142,15 +1250,26 @@ var a=null,b=null,pv=o(new Date(y,0,1,12));
 for(var e=new Date(y,0,2,12);e.getFullYear()==y;e.setDate(e.getDate()+1)){var c=o(e);if(c!=st&&pv==st)a=new Date(e);if(c==st&&pv!=st)b=new Date(e);pv=c}
 if(!a||!b)return base;function pd(t){var w=t.getDay(),lz=new Date(t.getFullYear(),t.getMonth()+1,0).getDate(),k=t.getDate()+7>lz?5:((t.getDate()-1)/7|0)+1;return 'M'+(t.getMonth()+1)+'.'+k+'.'+w}
 return base+ab(new Date(y,dM,15,12),ds)+fm(-ds)+','+pd(a)+','+pd(b)}catch(e){return ''}}
+function fail(){er.style.display='block';go.disabled=false;go.innerHTML='<span id="gt">Try again</span>'}
+function done(j){d('dh').textContent='Connected to '+sel.s;
+d('dloc').textContent=j.geo?('Approximate location set ('+(j.city||'nearby')+') -- refine it in the app for accuracy.'):'Location not found automatically -- set it in the app (Settings > Device > Location).';
+d('dn').classList.add('show')}
+/* The clock answers /connect straight away and then reports progress on
+   /connectstatus, so the page can count up instead of sitting on one request
+   for the whole join. A poll that fails is ignored, not treated as failure --
+   the clock is switching networks underneath us and a dropped request is
+   expected; only the clock's own "fail", or running out of tries, gives up. */
+function poll(n){if(n>25){fail();return}
+go.innerHTML='<span class="sp"></span> Connecting'+new Array((n%3)+2).join('.');
+fetch('/connectstatus').then(function(r){return r.json()}).then(function(j){
+if(j.state=='ok'){done(j);return}
+if(j.state=='fail'){fail();return}
+setTimeout(function(){poll(n+1)},800)})
+.catch(function(){setTimeout(function(){poll(n+1)},800)})}
 go.onclick=function(){if(!sel)return;go.disabled=true;er.style.display='none';go.innerHTML='<span class="sp"></span> Connecting...';
 var body='ssid='+encodeURIComponent(sel.s)+'&pass='+encodeURIComponent(pw.value)+'&pin='+encodeURIComponent(pin.value)+'&tz='+encodeURIComponent(tz());
 fetch('/connect',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:body})
-.then(function(r){return r.json()}).then(function(j){
-if(j.ok){d('dh').textContent='Connected to '+sel.s;
-d('dloc').textContent=j.geo?('Approximate location set ('+(j.city||'nearby')+') -- refine it in the app for accuracy.'):'Location not found automatically -- set it in the app (Settings > Device > Location).';
-d('dn').classList.add('show')}
-else{er.style.display='block';go.disabled=false;go.innerHTML='<span id="gt">Try again</span>'}})
-.catch(function(){er.style.display='block';go.disabled=false;go.innerHTML='<span id="gt">Try again</span>'})};
+.then(function(){setTimeout(function(){poll(0)},800)}).catch(fail)};
 skel();scan();
 </script></body></html>)PORTAL";
 
@@ -1230,10 +1349,22 @@ bool geolocateByIP(float &lat, float &lon, String &city) {
     return ok;
 }
 
-// The custom captive portal. Blocks (like WiFiManager did) until a network is
-// joined or the timeout expires -- only on first setup or after a WiFi reset.
-// Serves SETUP_PAGE; /scan lists networks; /connect saves creds + PIN + tz and
-// tries the join, reporting success so the page can show the right state.
+// ── the custom captive portal (first setup, or after a WiFi reset) ──
+//
+// Runs on the async server, like the rest of the API. The important part is
+// that the join attempt is a state machine driven by this function's own loop,
+// NOT a wait inside a request handler: /connect starts the attempt and answers
+// straight away, the page polls /connectstatus, and the browser shows live
+// progress instead of hanging on one request for twelve seconds. Waiting inside
+// an async callback is exactly the thing this whole server change exists to get
+// rid of -- and a phone that gave up mid-wait would have freed the request out
+// from under us (see LongRequest).
+enum PortalPhase { PORTAL_IDLE, PORTAL_TRYING, PORTAL_OK, PORTAL_FAIL };
+static PortalPhase portalPhase = PORTAL_IDLE;
+static unsigned long portalTryStart = 0;
+static String pSsid, pPass, pPin, pTz, pCity;
+static bool pGeoOk = false;
+
 bool runSetupPortal(uint32_t timeoutSec) {
     Serial.println("Opening Clockwise-Setup portal");
     WiFi.mode(WIFI_AP_STA);
@@ -1241,86 +1372,150 @@ bool runSetupPortal(uint32_t timeoutSec) {
     IPAddress apIP = WiFi.softAPIP();
     DNSServer dns;
     dns.start(53, "*", apIP);          // catch-all DNS so any URL pops the portal
-    ESP8266WebServer portal(80);
-    bool connected = false;
 
-    portal.on("/", [&portal]() { portal.send_P(200, "text/html", SETUP_PAGE); });
+    AsyncWebServer portal(80);
+    portalPhase = PORTAL_IDLE;
 
-    portal.on("/scan", [&portal]() {
-        int n = WiFi.scanNetworks();
+    portal.on("/", HTTP_GET, [](AsyncWebServerRequest *r) {
+        r->send_P(200, "text/html", SETUP_PAGE);
+    });
+
+    // The scan runs in the background and this reports on it, for the same
+    // reason /connect does: a blocking WiFi.scanNetworks() here runs inside a
+    // TCP callback, in system context, where it is not allowed to sit for
+    // seconds -- the software watchdog resets the chip. (It does: this was
+    // written as a blocking scan first, on the grounds that "it's only two
+    // seconds", and the portal rebooted every single time the page loaded.)
+    // Answers {"scanning":true} until results exist; the page retries.
+    portal.on("/scan", HTTP_GET, [](AsyncWebServerRequest *r) {
+        int n = WiFi.scanComplete();
+        if (n == WIFI_SCAN_FAILED) {          // -2: nothing started yet
+            WiFi.scanNetworks(true, false);   // true = async, returns immediately
+            r->send(200, "application/json", "{\"scanning\":true}");
+            return;
+        }
+        if (n == WIFI_SCAN_RUNNING) {         // -1: still going
+            r->send(200, "application/json", "{\"scanning\":true}");
+            return;
+        }
         String j = "[";
         for (int i = 0; i < n; i++) {
             if (i) j += ",";
-            int r = WiFi.RSSI(i);
-            int bars = r >= -55 ? 4 : r >= -67 ? 3 : r >= -78 ? 2 : 1;
+            int rssi = WiFi.RSSI(i);
+            int bars = rssi >= -55 ? 4 : rssi >= -67 ? 3 : rssi >= -78 ? 2 : 1;
             String s = WiFi.SSID(i);
             s.replace("\\", "\\\\"); s.replace("\"", "\\\"");
             j += "{\"s\":\"" + s + "\",\"b\":" + bars + ",\"l\":" +
                  (WiFi.encryptionType(i) == ENC_TYPE_NONE ? "0" : "1") + "}";
         }
         j += "]";
-        portal.send(200, "application/json", j);
+        r->send(200, "application/json", j);
         WiFi.scanDelete();
     });
 
-    portal.on("/connect", HTTP_POST, [&portal, &connected]() {
-        String ssid = portal.arg("ssid"), pass = portal.arg("pass");
-        String pin = portal.arg("pin"), tz = portal.arg("tz");
-        WiFi.begin(ssid.c_str(), pass.c_str());
-        uint32_t start = millis();
-        bool ok = false;
-        while (millis() - start < 12000) {
-            if (WiFi.status() == WL_CONNECTED) { ok = true; break; }
-            delay(200);
+    // Starts the attempt and returns immediately. The credentials are only
+    // held in RAM here -- nothing is written to flash unless the join works.
+    portal.on("/connect", HTTP_POST, [](AsyncWebServerRequest *r) {
+        if (portalPhase != PORTAL_TRYING) {
+            auto arg = [r](const char *k) {
+                return r->hasParam(k, true) ? r->getParam(k, true)->value() : String();
+            };
+            pSsid = arg("ssid"); pPass = arg("pass");
+            pPin  = arg("pin");  pTz   = arg("tz");
+            WiFi.begin(pSsid.c_str(), pPass.c_str());
+            portalTryStart = millis();
+            portalPhase = PORTAL_TRYING;
         }
-        if (ok) {
-            strlcpy(cfg.wifiSsid, ssid.c_str(), sizeof(cfg.wifiSsid));
-            strlcpy(cfg.wifiPass, pass.c_str(), sizeof(cfg.wifiPass));
-            if (pin.length()) strlcpy(cfg.apiToken, pin.c_str(), sizeof(cfg.apiToken));
-            // Only a value that looks like a POSIX rule -- a scripting-off
-            // browser posts this empty, and an empty must not wipe a good rule.
-            if (tz.length() >= 3) strlcpy(cfg.tzPosix, tz.c_str(), sizeof(cfg.tzPosix));
+        r->send(200, "application/json", "{\"state\":\"trying\"}");
+    });
 
-            // Best-effort approximate location -- see geolocateByIP(). Never
-            // blocks setup on failure; the app's location warning banner
-            // catches it if this doesn't land.
-            float glat, glon; String city;
-            bool geoOk = geolocateByIP(glat, glon, city);
-            if (geoOk) { cfg.lat = glat; cfg.lon = glon; }
-
-            saveConfig();
-            JsonDocument resp;
-            resp["ok"] = true;
-            resp["geo"] = geoOk;
-            if (geoOk) resp["city"] = city;
-            String out;
-            serializeJson(resp, out);
-            portal.send(200, "application/json", out);
-            connected = true;
+    // Polled by the page roughly once a second while it shows "Connecting...".
+    portal.on("/connectstatus", HTTP_GET, [](AsyncWebServerRequest *r) {
+        String out;
+        if (portalPhase == PORTAL_OK) {
+            JsonDocument d;
+            d["state"] = "ok";
+            d["geo"] = pGeoOk;
+            if (pGeoOk) d["city"] = pCity;
+            serializeJson(d, out);
+        } else if (portalPhase == PORTAL_FAIL) {
+            out = "{\"state\":\"fail\"}";
         } else {
-            portal.send(200, "application/json", "{\"ok\":false}");
+            out = "{\"state\":\"trying\"}";
         }
+        r->send(200, "application/json", out);
     });
 
     // Every other path (the phone's captive-portal probe) -> the page.
-    portal.onNotFound([&portal, apIP]() {
-        portal.sendHeader("Location", "http://" + apIP.toString() + "/", true);
-        portal.send(302, "text/plain", "");
+    portal.onNotFound([apIP](AsyncWebServerRequest *r) {
+        AsyncWebServerResponse *resp = r->beginResponse(302, "text/plain", "");
+        resp->addHeader("Location", "http://" + apIP.toString() + "/");
+        r->send(resp);
     });
 
     portal.begin();
-    uint32_t start = millis();
-    while (!connected && (timeoutSec == 0 || millis() - start < timeoutSec * 1000UL)) {
+
+    unsigned long start = millis();
+    unsigned long okAt = 0;
+    while (timeoutSec == 0 || millis() - start < timeoutSec * 1000UL) {
         dns.processNextRequest();
-        portal.handleClient();
         yield();
+
+        if (portalPhase == PORTAL_TRYING) {
+            if (WiFi.status() == WL_CONNECTED) {
+                strlcpy(cfg.wifiSsid, pSsid.c_str(), sizeof(cfg.wifiSsid));
+                strlcpy(cfg.wifiPass, pPass.c_str(), sizeof(cfg.wifiPass));
+                if (pPin.length()) strlcpy(cfg.apiToken, pPin.c_str(), sizeof(cfg.apiToken));
+                // Only a value that looks like a POSIX rule -- a scripting-off
+                // browser posts this empty, and an empty must not wipe a good rule.
+                if (pTz.length() >= 3) strlcpy(cfg.tzPosix, pTz.c_str(), sizeof(cfg.tzPosix));
+
+                // Best-effort approximate location -- see geolocateByIP(). Runs
+                // here rather than in a handler because it's a blocking HTTP
+                // call of its own. Never blocks setup on failure; the app's
+                // location warning banner catches it if this doesn't land.
+                float glat, glon;
+                pGeoOk = geolocateByIP(glat, glon, pCity);
+                if (pGeoOk) { cfg.lat = glat; cfg.lon = glon; }
+
+                saveConfig();
+                portalPhase = PORTAL_OK;
+                okAt = millis();
+            } else if (millis() - portalTryStart > 12000) {
+                portalPhase = PORTAL_FAIL;
+                WiFi.disconnect();
+            }
+        }
+
+        // Success: stay up a few seconds so the page can poll the result and
+        // show "Connected", then REBOOT rather than dismantling the portal and
+        // carrying on into normal operation.
+        //
+        // Rebooting is not laziness, it's the safer of the two paths. Tearing
+        // down here means shutting a live async server while the phone is still
+        // polling /connectstatus -- AsyncServer::end() closes the listening
+        // socket but does not clean up connections already open (its own source
+        // says as much), and those connections point at handler objects owned by
+        // the `portal` local, which dies the moment this function returns. Seen
+        // on the real clock: setup reported success, the clock joined the
+        // network, and then it never served anything until it was power-cycled.
+        // A reboot re-enters the ordinary boot path with saved credentials --
+        // the path that runs on every single power-on, and is therefore the
+        // best-tested code in the firmware, instead of the least.
+        if (portalPhase == PORTAL_OK && millis() - okAt > 4000) {
+            Serial.println("Setup complete -- rebooting into normal mode");
+            delay(200);
+            ESP.restart();
+        }
     }
-    delay(400);                         // let the final HTTP response flush
-    portal.stop();
+
+    // Only reached on timeout with no successful join. Nothing was saved, so
+    // there is no live connection to preserve and an ordinary teardown is fine.
+    portal.end();
     dns.stop();
     WiFi.softAPdisconnect(true);
     WiFi.mode(WIFI_STA);
-    return connected;
+    return false;
 }
 
 // Boot-time connect: saved creds first, the setup portal only if that fails.
@@ -1539,13 +1734,85 @@ void startMDNS() {
 }
 
 // ── local HTTP/JSON API — app talks to this directly over LAN, MQTT not required ──
-bool apiAuthOK() {
+bool apiAuthOK(AsyncWebServerRequest *request) {
     if (strlen(cfg.apiToken) == 0) return true;   // no PIN set yet -- open until user sets one
-    return httpServer.header("X-Auth-Token") == cfg.apiToken;
+    // No collectHeaders() equivalent needed: the async server keeps every
+    // header on requests routed through on(), so this is always available.
+    const AsyncWebHeader *h = request->getHeader("X-Auth-Token");
+    return h && h->value() == cfg.apiToken;
 }
-void apiUnauthorized() { httpServer.send(401, "application/json", "{\"error\":\"unauthorized\"}"); }
+void apiUnauthorized(AsyncWebServerRequest *request) {
+    request->send(401, "application/json", "{\"error\":\"unauthorized\"}");
+}
+// Every endpoint that talks to the sensor answers this when another radar
+// exchange is already in flight -- see RadarLock. Deliberately a distinct code
+// from the 504 "sensor not responding": nothing is wrong, just retry.
+void apiSensorBusy(AsyncWebServerRequest *request) {
+    request->send(409, "application/json", "{\"error\":\"sensor busy\"}");
+}
 
-void apiInfo() {
+// ── JSON request bodies ──
+//
+// The synchronous server buffered the whole body for us and handed it over as
+// httpServer.arg("plain"). The async server streams it instead: a body callback
+// fires per TCP chunk, and only once the last chunk lands does the request
+// callback run. So each POST endpoint needs the chunks stitched back together
+// first -- which is identical work for all eight of them, hence this helper
+// rather than eight copies of it.
+//
+// The buffer hangs off the request's own _tempObject, which the async server
+// free()s when the request is destroyed, so there's no leak on a client that
+// disconnects mid-upload. It must therefore be malloc'd, not new'd.
+static const size_t API_MAX_BODY = 2048;   // biggest real body is the 32-threshold
+                                           // bulk save, ~600 bytes; this is slack
+
+using JsonPostHandler = std::function<void(AsyncWebServerRequest *, JsonDocument &)>;
+
+static void attachJsonPost(const char *path, JsonPostHandler handler) {
+    httpServer.on(path, HTTP_POST,
+        // Runs after the body is fully received -- or immediately, if there
+        // wasn't one. An absent body is legitimate for /api/sensor/calibrate
+        // (all its options have defaults), so that case hands the handler an
+        // empty document rather than failing.
+        [handler](AsyncWebServerRequest *request) {
+            if (!apiAuthOK(request)) return apiUnauthorized(request);
+            JsonDocument doc;
+            size_t total = request->contentLength();
+            if (total > 0) {
+                if (total > API_MAX_BODY) {
+                    request->send(413, "application/json", "{\"error\":\"body too large\"}");
+                    return;
+                }
+                const char *body = (const char *)request->_tempObject;
+                if (!body) {   // the malloc below failed -- say so rather than
+                               // silently applying an empty config
+                    request->send(500, "application/json", "{\"error\":\"out of memory\"}");
+                    return;
+                }
+                if (deserializeJson(doc, body)) {
+                    request->send(400, "application/json", "{\"error\":\"bad json\"}");
+                    return;
+                }
+            }
+            handler(request, doc);
+        },
+        nullptr,   // no file upload on these
+        [](AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total) {
+            if (index == 0) {
+                if (total > API_MAX_BODY) return;   // leave it NULL; rejected above
+                char *buf = (char *)malloc(total + 1);
+                if (!buf) return;                   // ditto -- reported as a 500
+                buf[0] = 0;
+                request->_tempObject = buf;
+            }
+            char *buf = (char *)request->_tempObject;
+            if (!buf) return;
+            memcpy(buf + index, data, len);
+            buf[index + len] = 0;
+        });
+}
+
+void apiInfo(AsyncWebServerRequest *request) {
     JsonDocument doc;
     doc["name"]         = cfg.deviceName;
     doc["fw"]           = FW_VERSION;
@@ -1566,11 +1833,11 @@ void apiInfo() {
     doc["freeSketchSpace"] = ESP.getFreeSketchSpace();
     doc["flashChipSize"]   = ESP.getFlashChipRealSize();
     String out; serializeJson(doc, out);
-    httpServer.send(200, "application/json", out);
+    request->send(200, "application/json", out);
 }
 
-void apiState() {
-    if (!apiAuthOK()) return apiUnauthorized();
+void apiState(AsyncWebServerRequest *request) {
+    if (!apiAuthOK(request)) return apiUnauthorized(request);
     JsonDocument doc;
     // The clock's own time, straight off the RTC -- the app shows this rather
     // than the phone's clock, so a drifted/unsynced clock is actually visible.
@@ -1619,11 +1886,11 @@ void apiState() {
     // ITS own timezone and call a correct clock wrong.
     doc["tzOff"]         = currentTzOffsetHours();
     String out; serializeJson(doc, out);
-    httpServer.send(200, "application/json", out);
+    request->send(200, "application/json", out);
 }
 
-void apiConfigGet() {
-    if (!apiAuthOK()) return apiUnauthorized();
+void apiConfigGet(AsyncWebServerRequest *request) {
+    if (!apiAuthOK(request)) return apiUnauthorized(request);
     JsonDocument doc;
     doc["name"]       = cfg.deviceName;
     doc["mqttHost"]   = cfg.mqttHost;
@@ -1663,27 +1930,25 @@ void apiConfigGet() {
     doc["autoRebootDays"]  = cfg.autoRebootIntervalDays;
     doc["autoRebootHour"]  = cfg.autoRebootHour;
     String out; serializeJson(doc, out);
-    httpServer.send(200, "application/json", out);
+    request->send(200, "application/json", out);
 }
 
-void apiConfigPost() {
-    if (!apiAuthOK()) return apiUnauthorized();
-    JsonDocument doc;
-    if (deserializeJson(doc, httpServer.arg("plain"))) { httpServer.send(400, "application/json", "{\"error\":\"bad json\"}"); return; }
+// The eight POST endpoints below are registered through attachJsonPost(), which
+// has already checked auth and parsed the body by the time they run -- so they
+// take the parsed document rather than reaching for the raw body themselves.
+void apiConfigPost(AsyncWebServerRequest *request, JsonDocument &doc) {
     applyConfigJson(doc);
-    httpServer.send(200, "application/json", "{\"ok\":true}");
+    request->send(200, "application/json", "{\"ok\":true}");
 }
 
-void apiNamePost() {
-    if (!apiAuthOK()) return apiUnauthorized();
-    JsonDocument doc;
-    if (deserializeJson(doc, httpServer.arg("plain")) || !doc["name"].is<const char*>()) {
-        httpServer.send(400, "application/json", "{\"error\":\"bad json\"}"); return;
+void apiNamePost(AsyncWebServerRequest *request, JsonDocument &doc) {
+    if (!doc["name"].is<const char*>()) {
+        request->send(400, "application/json", "{\"error\":\"bad json\"}"); return;
     }
     strlcpy(cfg.deviceName, doc["name"], sizeof(cfg.deviceName));
     saveConfig();
     MDNS.addServiceTxt("http", "tcp", "name", cfg.deviceName);
-    httpServer.send(200, "application/json", "{\"ok\":true}");
+    request->send(200, "application/json", "{\"ok\":true}");
 }
 
 // Live brightness while the user drags the app's slider.
@@ -1692,33 +1957,34 @@ void apiNamePost() {
 // times a second, and /api/config would mean a LittleFS write per update --
 // slow enough to make the slider lag, and needless wear on the flash. The app
 // sends the final value to /api/config once on release to persist it.
-void apiBrightnessPost() {
-    if (!apiAuthOK()) return apiUnauthorized();
-    JsonDocument doc;
-    if (deserializeJson(doc, httpServer.arg("plain")) || !doc["v"].is<int>()) {
-        httpServer.send(400, "application/json", "{\"error\":\"bad json\"}"); return;
+void apiBrightnessPost(AsyncWebServerRequest *request, JsonDocument &doc) {
+    if (!doc["v"].is<int>()) {
+        request->send(400, "application/json", "{\"error\":\"bad json\"}"); return;
     }
     cancelFade();   // cancel any scheduler fade -- the user is in charge now
     previewHoldUntil = millis() + PREVIEW_HOLD_MS;
     setBrightness(doc["v"]);
-    httpServer.send(200, "application/json", "{\"ok\":true}");
+    request->send(200, "application/json", "{\"ok\":true}");
 }
 
-void apiCmdPost() {
-    if (!apiAuthOK()) return apiUnauthorized();
-    JsonDocument doc;
-    if (deserializeJson(doc, httpServer.arg("plain"))) { httpServer.send(400, "application/json", "{\"error\":\"bad json\"}"); return; }
+void apiCmdPost(AsyncWebServerRequest *request, JsonDocument &doc) {
     String c = doc["cmd"] | "";
-    if (c == "reboot") { httpServer.send(200, "application/json", "{\"ok\":true}"); delay(200); ESP.restart(); return; }
+    // scheduleReboot(), not ESP.restart() -- see its comment: restarting from
+    // inside an async callback would cut the connection before this reply left.
+    if (c == "reboot") { request->send(200, "application/json", "{\"ok\":true}"); scheduleReboot(); return; }
     if (c == "sync") ntpSync();
-    httpServer.send(200, "application/json", "{\"ok\":true}");
+    request->send(200, "application/json", "{\"ok\":true}");
 }
 
 // ── radar API -- live data is free (cached fields, no serial round-trip);
 // config/calibration calls are blocking (they talk to the sensor over UART
 // and wait for its ACK) and are meant for a settings screen, not polling. ──
-void apiSensorGet() {
-    if (!apiAuthOK()) return apiUnauthorized();
+void apiSensorGet(AsyncWebServerRequest *request) {
+    if (!apiAuthOK(request)) return apiUnauthorized(request);
+    // No RadarLock here on purpose: every field below is a cached value the
+    // streaming parser already filled in. This endpoint touches no UART, which
+    // is what lets the app keep polling live data at 300ms even while a
+    // calibration or a threshold save has the sensor locked.
     JsonDocument doc;
     auto r = radar.read();
     doc["connected"]   = r.connected;
@@ -1740,7 +2006,7 @@ void apiSensorGet() {
         }
     }
     String out; serializeJson(doc, out);
-    httpServer.send(200, "application/json", out);
+    request->send(200, "application/json", out);
 }
 
 // Reads the sensor's own settings (they live on ITS flash, not cfg). Kept
@@ -1754,8 +2020,13 @@ void apiSensorGet() {
 // enableConfig pauses the sensor's stream. Whatever happens, endConfig() runs
 // before returning (it retries internally) so the sensor is never left stuck
 // in config mode -- that stranding is exactly what silenced it before.
-void apiSensorConfigGet() {
-    if (!apiAuthOK()) return apiUnauthorized();
+void apiSensorConfigGet(AsyncWebServerRequest *request) {
+    if (!apiAuthOK(request)) return apiUnauthorized(request);
+    startRadarJob(request, RadarJob::CONFIG_GET);
+}
+
+// Performed from loop(), not from the handler above -- see RadarJob.
+static String doSensorConfigGet(int &status) {
     // Permissive, deliberately: enableConfig's ACK is hard to catch amid the
     // dense engineering stream, so it often returns false EVEN THOUGH the
     // sensor did enter config mode (proven by the mode switch working when its
@@ -1778,19 +2049,23 @@ void apiSensorConfigGet() {
     doc["engineering"] = cfg.sensorEngineering;
     radar.endConfig(300);   // always resume streaming
     if (!any) {   // nothing read back -> the sensor really isn't answering
-        httpServer.send(504, "application/json", "{\"error\":\"sensor not responding\"}");
-        return;
+        status = 504;
+        return "{\"error\":\"sensor not responding\"}";
     }
     String out; serializeJson(doc, out);
-    httpServer.send(200, "application/json", out);
+    return out;
 }
 
 // The 16 per-gate motion + 16 micro-motion thresholds, on demand. Separate
 // from the light config read because it's 32 serial round-trips -- fine for a
 // deliberate "load advanced tuning" tap, too heavy to fold into the settings
 // screen opening. Same permissive enter/always-exit pattern.
-void apiSensorThresholdsGet() {
-    if (!apiAuthOK()) return apiUnauthorized();
+void apiSensorThresholdsGet(AsyncWebServerRequest *request) {
+    if (!apiAuthOK(request)) return apiUnauthorized(request);
+    startRadarJob(request, RadarJob::THRESHOLDS_GET);
+}
+
+static String doSensorThresholdsGet(int &status) {
     radar.enableConfig(2500);
     JsonDocument doc;
     JsonArray mt = doc["motionThresholdDb"].to<JsonArray>();
@@ -1802,20 +2077,26 @@ void apiSensorThresholdsGet() {
         if (radar.readMicroThresholdDb(i, v))  { xt.add(v); any = true; } else xt.add(nullptr);
     }
     radar.endConfig(300);
-    if (!any) { httpServer.send(504, "application/json", "{\"error\":\"sensor not responding\"}"); return; }
+    if (!any) { status = 504; return "{\"error\":\"sensor not responding\"}"; }
     String out; serializeJson(doc, out);
-    httpServer.send(200, "application/json", out);
+    return out;
 }
 
 // Applies whichever fields are present; only touches the ESP's own flash
 // (cfg.json) if "engineering" is included and actually changes -- everything
 // else (thresholds, max distance, delay) lives on the sensor's own flash and
 // isn't written there unless "save":true is also sent.
-void apiSensorConfigPost() {
-    if (!apiAuthOK()) return apiUnauthorized();
-    JsonDocument doc;
-    if (deserializeJson(doc, httpServer.arg("plain"))) { httpServer.send(400, "application/json", "{\"error\":\"bad json\"}"); return; }
+void apiSensorConfigPost(AsyncWebServerRequest *request, JsonDocument &doc) {
+    startRadarJob(request, RadarJob::CONFIG_POST, &doc);
+}
 
+// Keeps the display ticking through the ~6s it takes to write all 32
+// thresholds -- see its definition further down, next to the tick state it
+// borrows.
+static void keepDisplayTicking();
+
+static String doSensorConfigPost(int &status) {
+    JsonDocument &doc = radarJob.params;
     String keys;
     if (doc.size() > 0) {
         for (JsonPairConst kv : doc.as<JsonObjectConst>()) {
@@ -1889,9 +2170,10 @@ void apiSensorConfigPost() {
         logAdd(msg);
     }
 
-    String out = String("{\"ok\":") + (wroteOk ? "true" : "false") +
-                 ",\"saved\":" + (saved ? "true" : "false") + "}";
-    httpServer.send(200, "application/json", out);
+    // The log entry above is written either way -- the settings really were
+    // applied, whether or not anyone is still listening for the confirmation.
+    return String("{\"ok\":") + (wroteOk ? "true" : "false") +
+           ",\"saved\":" + (saved ? "true" : "false") + "}";
 }
 
 // Single-gate threshold write, for the app's per-gate tuning screen. Kept
@@ -1901,26 +2183,30 @@ void apiSensorConfigPost() {
 // gate index instead, so touching gate 9 can never accidentally clobber
 // gates 0-8.
 // Oldest-first array of recent event strings -- see logAdd().
-void apiLogGet() {
-    if (!apiAuthOK()) return apiUnauthorized();
+void apiLogGet(AsyncWebServerRequest *request) {
+    if (!apiAuthOK(request)) return apiUnauthorized(request);
     JsonDocument doc;
     JsonArray a = doc["log"].to<JsonArray>();
     int start = (logCount < LOG_CAP) ? 0 : logHead;
     for (int i = 0; i < logCount; i++) a.add(logBuf[(start + i) % LOG_CAP]);
     String out; serializeJson(doc, out);
-    httpServer.send(200, "application/json", out);
+    request->send(200, "application/json", out);
 }
 
-void apiSensorGatePost() {
-    if (!apiAuthOK()) return apiUnauthorized();
-    JsonDocument doc;
-    if (deserializeJson(doc, httpServer.arg("plain")) || !doc["gate"].is<int>()) {
-        httpServer.send(400, "application/json", "{\"error\":\"bad json\"}"); return;
+void apiSensorGatePost(AsyncWebServerRequest *request, JsonDocument &doc) {
+    if (!doc["gate"].is<int>()) {
+        request->send(400, "application/json", "{\"error\":\"bad json\"}"); return;
     }
     int gate = doc["gate"];
     if (gate < 0 || gate > 15) {
-        httpServer.send(400, "application/json", "{\"error\":\"gate must be 0-15\"}"); return;
+        request->send(400, "application/json", "{\"error\":\"gate must be 0-15\"}"); return;
     }
+    startRadarJob(request, RadarJob::GATE_POST, &doc);
+}
+
+static String doSensorGatePost(int &status) {
+    JsonDocument &doc = radarJob.params;
+    int gate = doc["gate"];
     bool save = doc["save"] | false;
     bool ok = true;
     if (save) {
@@ -1946,9 +2232,8 @@ void apiSensorGatePost() {
     if (save) msg += ok ? " (saved to sensor)" : " (SAVE FAILED)";
     logAdd(msg);
 
-    String out = String("{\"ok\":") + (ok ? "true" : "false") +
-                 ",\"saved\":" + (ok ? "true" : "false") + "}";
-    httpServer.send(200, "application/json", out);
+    return String("{\"ok\":") + (ok ? "true" : "false") +
+           ",\"saved\":" + (ok ? "true" : "false") + "}";
 }
 
 // Starts calibration and returns immediately -- the actual run (up to 120s,
@@ -1967,10 +2252,18 @@ void apiSensorGatePost() {
 // all -- the consecutive-miss counter in loop() already independently guards
 // against a truly dead link, so this cap only needs to be a generous backstop
 // against an endless run, not a tight budget).
-void apiSensorCalibratePost() {
-    if (!apiAuthOK()) return apiUnauthorized();
-    JsonDocument doc;
-    deserializeJson(doc, httpServer.arg("plain"));   // optional body, ok if empty/absent
+void apiSensorCalibratePost(AsyncWebServerRequest *request, JsonDocument &doc) {
+    startRadarJob(request, RadarJob::CALIBRATE, &doc);
+}
+
+// Entering config mode and issuing the start command is itself a couple of
+// seconds of UART, so even "kick it off and return" belongs in loop(). Once
+// started, radarBusy stays held for the whole run -- released by the poll block
+// at the bottom of loop() when the run ends, which is also why calRunning is no
+// longer the concurrency gate it was informally doubling as: radarBusy is, and
+// calRunning now just says which phase the progress endpoint should report.
+static String doSensorCalibrate(int &status) {
+    JsonDocument &doc = radarJob.params;
     uint8_t trig  = doc["trigger"] | 3;
     uint8_t hold  = doc["hold"]    | 3;
     uint8_t micro = doc["micro"]   | 3;
@@ -1986,12 +2279,17 @@ void apiSensorCalibratePost() {
     calGotInterference = false;
     calStartMs = millis();
     calLastPollMs = calStartMs;   // first poll in loop() waits one interval, same as the old delay(500) pacing
-    httpServer.send(200, "application/json", "{\"ok\":true}");
+    // If the client vanished we still leave the run going -- it's the sensor's
+    // own multi-second job now, loop() drives it to completion and releases
+    // radarBusy, and the app can pick the result up from the progress endpoint
+    // when it comes back.
+    return "{\"ok\":true}";
 }
 
 // Instant -- just reports whatever loop()'s calibration poll last learned.
-void apiSensorCalibrateProgressGet() {
-    if (!apiAuthOK()) return apiUnauthorized();
+// Touches no UART, so no lock: the app can poll this freely mid-run.
+void apiSensorCalibrateProgressGet(AsyncWebServerRequest *request) {
+    if (!apiAuthOK(request)) return apiUnauthorized(request);
     JsonDocument resp;
     resp["running"] = calRunning;
     resp["done"] = calDone;
@@ -2005,17 +2303,164 @@ void apiSensorCalibrateProgressGet() {
     }
     String out;
     serializeJson(resp, out);
-    httpServer.send(200, "application/json", out);
+    request->send(200, "application/json", out);
 }
 
-void apiSensorAutoGainPost() {
-    if (!apiAuthOK()) return apiUnauthorized();
+void apiSensorAutoGainPost(AsyncWebServerRequest *request) {
+    if (!apiAuthOK(request)) return apiUnauthorized(request);
+    startRadarJob(request, RadarJob::AUTOGAIN);
+}
+
+static String doSensorAutoGain(int &status) {
     radar.enableConfig(2500);
     radar.startAutoGain();
     bool done = radar.autoGainDone(5000);
     radar.endConfig();
-    String out = String("{\"ok\":") + (done ? "true" : "false") + "}";
-    httpServer.send(200, "application/json", out);
+    return String("{\"ok\":") + (done ? "true" : "false") + "}";
+}
+
+// Drives whatever the handlers parked. Called once per loop() -- this is the
+// only place radar config-mode exchanges happen now, which is the whole point:
+// here, taking six seconds is merely slow, not fatal.
+void serviceRadarJob() {
+    if (radarJob.kind == RadarJob::NONE || radarBusy) return;
+
+    RadarJob::Kind kind = radarJob.kind;
+    AsyncWebServerRequest *req = radarJob.req;
+    int status = 200;
+    String body;
+
+    radarBusy = true;
+    switch (kind) {
+        case RadarJob::CONFIG_GET:     body = doSensorConfigGet(status); break;
+        case RadarJob::THRESHOLDS_GET: body = doSensorThresholdsGet(status); break;
+        case RadarJob::CONFIG_POST:    body = doSensorConfigPost(status); break;
+        case RadarJob::GATE_POST:      body = doSensorGatePost(status); break;
+        case RadarJob::AUTOGAIN:       body = doSensorAutoGain(status); break;
+        case RadarJob::CALIBRATE:      body = doSensorCalibrate(status); break;
+        default: break;
+    }
+    // Calibration keeps the radar for its whole run; everything else is done.
+    if (kind != RadarJob::CALIBRATE) radarBusy = false;
+
+    // Clear the slot before replying, so the reply itself can't race a new
+    // request into a half-finished job.
+    bool clientStillThere = (radarJob.req != nullptr);
+    radarJob.kind = RadarJob::NONE;
+    radarJob.req = nullptr;
+    radarJob.params.clear();
+
+    // req is only safe to touch if the disconnect callback never fired -- the
+    // server frees the request there, and these exchanges run long enough for
+    // a client to genuinely give up partway.
+    if (clientStillThere && req) req->send(status, "application/json", body);
+}
+
+// ── OTA firmware upload ──
+//
+// Hand-rolled because ESP8266HTTPUpdateServer only works with the synchronous
+// server. Everything visible from outside is kept identical to what it
+// replaced, because this is the only way firmware reaches this device and a
+// broken /update is unrecoverable without opening the case:
+//
+//   curl -u "admin:<API PIN>" -F "image=@firmware.bin" http://<ip>/update
+//
+// So: same path, same POST, same multipart field, and the same HTTP Basic auth
+// with username "admin" and the API PIN as the password -- NOT the X-Auth-Token
+// header the JSON API uses. The async server parses multipart/form-data itself,
+// which is what makes curl's -F work here with no parsing code of our own.
+// Checks the Basic credentials by hand rather than calling
+// request->authenticate(), which is BROKEN on ESP8266 in this library and
+// always returns false. It length-checks the incoming base64 against the core's
+// base64_encode_expected_len(), and that macro budgets for a newline every 72
+// characters -- so for a short "admin:PIN" it expects 17 characters where the
+// real header carries 16, and bails before comparing anything. Encoding our own
+// expected value and comparing strings sidesteps it entirely.
+static bool otaAuthOK(AsyncWebServerRequest *request) {
+    if (strlen(cfg.apiToken) == 0) return true;   // no PIN set -- same as the rest of the API
+    const AsyncWebHeader *h = request->getHeader("Authorization");
+    if (!h) return false;
+    String expected = "Basic " + base64::encode(String("admin:") + cfg.apiToken, false);
+    return h->value() == expected;
+}
+
+void setupOTA() {
+    httpServer.on("/update", HTTP_POST,
+        // Runs once the upload is finished (or has failed).
+        [](AsyncWebServerRequest *request) {
+            bool ok = !Update.hasError();
+            if (ok) {
+                request->send(200, "text/plain", "Update Success! Rebooting...");
+                scheduleReboot(600);   // never ESP.restart() here -- see scheduleReboot()
+            } else {
+                // Say which failure it was. An MD5 mismatch in particular means
+                // the transfer was corrupt and the old firmware is still intact
+                // and running -- worth being able to tell apart from a flash or
+                // auth problem when this goes wrong remotely.
+                String why = "Update Failed (error " + String(Update.getError()) + ")";
+                logAdd("OTA " + why);
+                request->send(500, "text/plain", why);
+            }
+        },
+        // Runs per chunk of the uploaded file.
+        [](AsyncWebServerRequest *request, String filename, size_t index,
+           uint8_t *data, size_t len, bool final) {
+            // An unauthenticated upload still gets its remaining chunks
+            // delivered here -- rejecting the request doesn't stop the body
+            // that's already in flight. Latch the refusal so those chunks are
+            // dropped outright instead of being offered to Update on every
+            // call. Static is safe: uploads are serialised, one at a time.
+            static bool otaRejected = false;
+            if (index == 0) {
+                otaRejected = !otaAuthOK(request);
+                if (otaRejected) {
+                    // Basic, not Digest (the library's default): curl -u sends
+                    // Basic credentials up front, so this challenge is only
+                    // ever seen by a client that sent none at all.
+                    return request->requestAuthentication(nullptr, false);
+                }
+                logAdd("OTA update started");
+                // Tell the updater the writes are arriving asynchronously, so
+                // begin() doesn't sit erasing flash inside a TCP callback.
+                Update.runAsync(true);
+                // Same sizing the stock updater used: claim all the free
+                // sketch space, since the multipart body is larger than the
+                // firmware itself and its real size isn't known up front.
+                uint32_t maxSketchSpace = (ESP.getFreeSketchSpace() - 0x1000) & 0xFFFFF000;
+                if (!Update.begin(maxSketchSpace, U_FLASH)) {
+                    logAdd("OTA failed to start: " + String(Update.getError()));
+                    return;
+                }
+                // Optional integrity check. If the client sends the firmware's
+                // MD5 as a form field ahead of the file, Update verifies what
+                // actually landed in flash and refuses to install a mismatch --
+                // turning a corrupted transfer into "update failed, still
+                // running the old firmware" instead of a device that boots to
+                // garbage. Worth having: exactly that happened once during this
+                // migration's testing, reporting success and then booting to a
+                // nonsense load address, and it was never reproducible.
+                //
+                // Same "md5" field name the stock ESP8266HTTPUpdateServer used,
+                // so it's a familiar convention rather than a private one. It
+                // must precede the file part in the multipart body (curl -F
+                // keeps the order given); absent, behaviour is exactly as before.
+                if (request->hasParam("md5", true)) {
+                    String md5 = request->getParam("md5", true)->value();
+                    md5.trim(); md5.toLowerCase();
+                    if (md5.length() == 32 && Update.setMD5(md5.c_str())) {
+                        logAdd("OTA: verifying against supplied MD5");
+                    } else {
+                        logAdd("OTA: ignoring malformed md5 field");
+                    }
+                }
+            }
+            if (otaRejected || Update.hasError()) return;
+            if (Update.write(data, len) != len) {
+                logAdd("OTA write failed at " + String(index) + ": " + String(Update.getError()));
+                return;
+            }
+            if (final && !Update.end(true)) logAdd("OTA finalise failed: " + String(Update.getError()));   // true = size is whatever arrived
+        });
 }
 
 // ── MQTT (optional overlay -- app/local API work without it) ──
@@ -2165,12 +2610,56 @@ unsigned long lastTick = 0;
 unsigned long lastMqttPublish = 0;
 
 bool btnPressed  = false;
+bool colonBlankedThisSec = false;
+
+// Given to the radar driver via onIdle(), so the clock keeps ticking through
+// every wait inside it -- a bulk threshold save is ~6.2s, and without this the
+// display simply stops for the duration.
+//
+// Two things measured on the real clock shaped this, both of which contradicted
+// the obvious guess:
+//
+//   - Hooking only the gap between threshold writes barely helped. The 31
+//     writes take 19ms each, ~0.6s of the 6.2s total; the other ~5.6s is spent
+//     waiting for the sensor's flash commit and for config mode to open and
+//     close. Hence onIdle() covering every wait in the driver, not just writes.
+//
+//   - Redrawing the time is not enough on its own. The display shows hours and
+//     minutes, which don't change inside a six-second window anyway -- the only
+//     thing visibly moving is the colon blinking. So both halves of the blink
+//     have to run here, the "on" at the second boundary and the "off" 800ms in.
+//     Doing only the first left the colon lit solid, which reads as a frozen
+//     clock exactly like no redraw at all.
+//
+// Deliberately the bare minimum otherwise. NOT the full tick from loop(), which
+// also runs the brightness schedule, the daily NTP sync and the
+// scheduled-restart check -- none of which should fire re-entrantly from inside
+// a half-finished sensor write. Touches the RTC over I2C and the shift
+// registers, never the radar's UART.
+static void keepDisplayTicking() {
+    if (manualMode || btnPressed) return;
+    unsigned long now = millis();
+    if (colonOn && !colonBlankedThisSec && now - lastTick >= 800) {
+        colonBlankedThisSec = true;
+        colonOn = false;
+        frame[COLON_OUT] = false;   // cheap direct frame edit, no full recompute
+        shiftFrame();
+        return;
+    }
+    if (now - lastTick < 1000) return;
+    lastTick = now;
+    colonOn = true;
+    colonBlankedThisSec = false;
+    int h, m, s, dd, mo, yr, dw; bool pm;
+    if (rtcReadAll(h, pm, m, s, dd, mo, yr, dw)) renderAll(h, m, dd, mo, yr, (dw == 0) ? 7 : dw);
+}
+
 unsigned long btnPressStart = 0;
 // Whole seconds the button has been held, capped at BTN_ABORT. Drives both
 // what the display shows and which tier fires on release.
 int  btnHeldSecs = 0;
 
-void apiDebugCmdPost();   // defined below setup(), which registers it as a route
+void apiDebugCmdPost(AsyncWebServerRequest *request, JsonDocument &doc);   // defined below setup(), which registers it as a route
 
 // Event callbacks, not polling -- these fire on the actual connect/drop
 // rather than needing a periodic WiFi.status() check added somewhere. Purely
@@ -2181,6 +2670,8 @@ WiFiEventHandler wifiGotIpHandler, wifiDisconnectedHandler;
 void setup() {
     Serial.begin(115200); delay(300);
     radar.begin(Serial);
+    // Keep the clock ticking through every wait inside the driver -- see onIdle().
+    radar.onIdle(keepDisplayTicking);
     pinMode(PIN_SDI, OUTPUT); pinMode(PIN_CLK, OUTPUT);
     pinMode(PIN_LE, OUTPUT);  pinMode(PIN_OE, OUTPUT);
     pinMode(PIN_BUTTON, INPUT_PULLUP);   // idle HIGH, pressed pulls it to GND
@@ -2222,49 +2713,50 @@ void setup() {
     }
     ntpSync();
 
-    httpServer.collectHeaders("X-Auth-Token");
+    // No collectHeaders() any more -- the async server keeps all headers on
+    // routed requests, so apiAuthOK() can just ask for X-Auth-Token.
     httpServer.on("/api/info", HTTP_GET, apiInfo);
     httpServer.on("/api/state", HTTP_GET, apiState);
     httpServer.on("/api/config", HTTP_GET, apiConfigGet);
-    httpServer.on("/api/config", HTTP_POST, apiConfigPost);
-    httpServer.on("/api/name", HTTP_POST, apiNamePost);
-    httpServer.on("/api/brightness", HTTP_POST, apiBrightnessPost);
-    httpServer.on("/api/cmd", HTTP_POST, apiCmdPost);
-    httpServer.on("/api/sensor", HTTP_GET, apiSensorGet);
-    httpServer.on("/api/sensor/config", HTTP_GET, apiSensorConfigGet);
-    httpServer.on("/api/sensor/config", HTTP_POST, apiSensorConfigPost);
-    httpServer.on("/api/sensor/thresholds", HTTP_GET, apiSensorThresholdsGet);
-    httpServer.on("/api/sensor/gate", HTTP_POST, apiSensorGatePost);
     httpServer.on("/api/log", HTTP_GET, apiLogGet);
-    httpServer.on("/api/debugcmd", HTTP_POST, apiDebugCmdPost);
-    httpServer.on("/api/sensor/calibrate", HTTP_POST, apiSensorCalibratePost);
+    // ORDER MATTERS HERE, unlike with the old server. ESP8266WebServer matched
+    // a route's path exactly; the async server also matches anything *below*
+    // it, and takes the first route that matches. So "/api/sensor" would
+    // swallow "/api/sensor/config" and every other sub-path if it came first --
+    // the sub-paths must be registered before it. Anything new under
+    // /api/sensor/ goes above this line, not below.
+    httpServer.on("/api/sensor/config", HTTP_GET, apiSensorConfigGet);
+    httpServer.on("/api/sensor/thresholds", HTTP_GET, apiSensorThresholdsGet);
     httpServer.on("/api/sensor/calibrate/progress", HTTP_GET, apiSensorCalibrateProgressGet);
-    httpServer.on("/api/sensor/autogain", HTTP_POST, apiSensorAutoGainPost);
-    // No browser upload form. Registered before httpUpdater so this GET handler
-    // wins (the server takes the first match), leaving only the POST the app
-    // uses. The stock form is a second, unstyled way in that nobody wants and
-    // nobody tests; the app does this properly, with progress. The only web UI
-    // this device should serve is the first-time WiFi setup portal.
-    httpServer.on("/update", HTTP_GET, []() {
-        httpServer.send(404, "text/plain", "");   // blank -- no browser upload form
+    httpServer.on("/api/sensor", HTTP_GET, apiSensorGet);
+    httpServer.on("/api/sensor/autogain", HTTP_POST, apiSensorAutoGainPost);   // no body
+    // The JSON-body POSTs: attachJsonPost() reassembles the streamed body and
+    // checks auth before calling these -- see its comment.
+    attachJsonPost("/api/config", apiConfigPost);
+    attachJsonPost("/api/name", apiNamePost);
+    attachJsonPost("/api/brightness", apiBrightnessPost);
+    attachJsonPost("/api/cmd", apiCmdPost);
+    attachJsonPost("/api/sensor/config", apiSensorConfigPost);
+    attachJsonPost("/api/sensor/gate", apiSensorGatePost);
+    attachJsonPost("/api/debugcmd", apiDebugCmdPost);
+    attachJsonPost("/api/sensor/calibrate", apiSensorCalibratePost);   // body optional
+    // No browser upload form: a bare 404 on GET /update. The stock updater's
+    // form was a second, unstyled way in that nobody wants and nobody tests;
+    // the app does this properly, with progress. The only web UI this device
+    // should serve is the first-time WiFi setup portal.
+    httpServer.on("/update", HTTP_GET, [](AsyncWebServerRequest *request) {
+        request->send(404, "text/plain", "");
     });
-    if (strlen(cfg.apiToken) > 0) httpUpdater.setup(&httpServer, "/update", "admin", cfg.apiToken);
-    else httpUpdater.setup(&httpServer, "/update");
+    setupOTA();
     // Any unknown path: a bare 404, no body. Nothing to see -- the app uses the
     // /api/* endpoints, and this device serves no browsable pages once online.
-    httpServer.onNotFound([]() { httpServer.send(404, "text/plain", ""); });
-    // Deliberately NOT keepAlive(true): measured on the real clock, connection
-    // reuse made no difference (63.0ms vs 63.6ms median), and holding a
-    // connection open risks starving other clients on a server that handles
-    // one at a time.
+    httpServer.onNotFound([](AsyncWebServerRequest *request) { request->send(404, "text/plain", ""); });
+    // No setNoDelay() call needed any more -- the async server disables Nagle
+    // on its listening socket itself. (It mattered: measured on the real clock,
+    // ping was ~2ms but an HTTP request took ~63ms, all of it spent inside the
+    // ESP waiting on a delayed ACK. Without it the brightness slider can't
+    // update faster than ~16 times a second.)
     httpServer.begin();
-
-    // Disable Nagle. Measured: ping to this device is ~2ms but an HTTP request
-    // took ~63ms, and the time was being spent inside the ESP, not on the
-    // network. That gap is the classic Nagle/delayed-ACK stall -- the response
-    // body sits waiting for an ACK of the headers. Without this the brightness
-    // slider can never update faster than ~16 times a second.
-    httpServer.getServer().setNoDelay(true);
 
     // Boot banner only in debug mode (cfg.serialDebug) -- otherwise this TX
     // goes into the sensor's RX. In sensor mode the UART stays quiet.
@@ -2386,18 +2878,16 @@ String runDebugCmd(const String &lineIn) {
     }
 }
 
-void apiDebugCmdPost() {
-    if (!apiAuthOK()) return apiUnauthorized();
-    JsonDocument doc;
-    if (deserializeJson(doc, httpServer.arg("plain")) || !doc["cmd"].is<const char*>()) {
-        httpServer.send(400, "application/json", "{\"error\":\"bad json\"}"); return;
+void apiDebugCmdPost(AsyncWebServerRequest *request, JsonDocument &doc) {
+    if (!doc["cmd"].is<const char*>()) {
+        request->send(400, "application/json", "{\"error\":\"bad json\"}"); return;
     }
     String result = runDebugCmd(String((const char *)doc["cmd"]));
     logAdd("cmd '" + String((const char *)doc["cmd"]) + "': " + result);
     JsonDocument resp;
     resp["output"] = result;
     String out; serializeJson(resp, out);
-    httpServer.send(200, "application/json", out);
+    request->send(200, "application/json", out);
 }
 
 // The USB serial debug console -- only runs when cfg.serialDebug is true (the
@@ -2419,19 +2909,19 @@ void handleSerialDebug() {
         while (Serial.available() && drain-- > 0) radar.feedByte((uint8_t)Serial.read());
         return;
     }
-    // Same guard, different blind spot it closes: while calibration is
-    // running, the sensor is in config mode, so connected() correctly reads
-    // false (no normal streaming frames are arriving) -- but the sensor is
-    // still very much alive, actively exchanging calibration-progress bytes
-    // with the calRunning poll below, on this same UART. Those are protocol
-    // ACKs, not console input, and mustn't be fed to the streaming parser
-    // either (it doesn't understand config-mode framing) -- just leave the
-    // UART alone entirely; calRunning's own polling reads them directly.
-    // Without this, starting calibration then arming the debug console (or
-    // vice versa) let calibration's own ACK bytes get misread as typed
-    // commands -- e.g. a stray 's' forced a real NTP sync, 'n'/'p'/'x'/a
+    // Same guard, different blind spot it closes: whenever something holds the
+    // radar lock -- a calibration run, or an HTTP handler reading settings --
+    // the sensor is in config mode, so connected() correctly reads false (no
+    // normal streaming frames are arriving) -- but the sensor is still very
+    // much alive, actively exchanging protocol bytes with the lock holder on
+    // this same UART. Those are ACKs, not console input, and mustn't be fed to
+    // the streaming parser either (it doesn't understand config-mode framing)
+    // -- just leave the UART alone entirely; the lock holder reads them
+    // directly. Without this, starting calibration then arming the debug
+    // console (or vice versa) let calibration's own ACK bytes get misread as
+    // typed commands -- e.g. a stray 's' forced a real NTP sync, 'n'/'p'/'x'/a
     // digit dropped the clock into manual mode, entirely from sensor noise.
-    if (calRunning) return;
+    if (radarBusy) return;
     int budget = 64;
     while (Serial.available() && budget-- > 0) {
         if (isDigit(Serial.peek())) {                       // number -> manual: light one output
@@ -2515,12 +3005,13 @@ void loop() {
     // and the radar is left idle -- use it with the sensor unplugged.
     if (cfg.serialDebug) {
         handleSerialDebug();
-    } else if (calRunning) {
-        // The sensor is in config mode running calibration -- it isn't
-        // streaming normal frames, and the calibration poll below does its
-        // own direct blocking reads on the same UART. Feeding bytes into the
-        // radar's stream parser here would race with that and corrupt both,
-        // so leave the UART alone entirely until calibration finishes.
+    } else if (radarBusy) {
+        // Something owns the UART right now -- a calibration run, or an HTTP
+        // handler mid config-mode exchange. In either case the sensor isn't
+        // streaming normal frames, and whoever holds the lock is doing its own
+        // direct blocking reads on this same UART. Feeding those bytes into the
+        // radar's stream parser here would race with that and corrupt both, so
+        // leave the UART alone entirely until the lock clears.
     } else {
         // Budget-capped so a noisy/floating RX can't monopolise the loop and
         // starve the display; leftover bytes are picked up next pass.
@@ -2558,6 +3049,10 @@ void loop() {
             radar.endConfig();
             calRunning = false;
             calDone = true;
+            radarBusy = false;   // taken by hand in apiSensorCalibratePost(); this
+                                 // is the one place the run can end, so this is the
+                                 // one place it gets released
+
             logAdd("Calibration " + String(calPercent >= 100 ? "complete" : "stopped") + " at " + String(calPercent) + "%" +
                    (calGotInterference && calInterference ? " (interference detected)" : ""));
             if (!calGotAnyProgress) logAdd("Calibration failed: sensor not responding");
@@ -2583,22 +3078,30 @@ void loop() {
     // ACK is lost in the data we must still send the exit, or the sensor is
     // left muted. On a streaming sensor a stray setOutputMode/endConfig is just
     // ignored; on a genuinely absent sensor all three are no-ops.
+    // radarBusy covers the old !calRunning check and more: with the async
+    // server, an HTTP handler's radar exchange can be in flight at any moment,
+    // not just a calibration. Skipping a tick costs nothing -- this only runs
+    // every 8s anyway, and a real fault is still there next time round.
     static unsigned long lastRadarMaint = 0;
-    if (!cfg.serialDebug && !calRunning && millis() - lastRadarMaint > 8000) {   // radar paused in debug mode / mid-calibration
+    if (!cfg.serialDebug && !radarBusy && millis() - lastRadarMaint > 8000) {   // radar paused in debug mode / busy elsewhere
         lastRadarMaint = millis();
-        const bool wrongMode = radar.connected() &&
-                               radar.haveEnergyGates() != cfg.sensorEngineering;
-        // "was alive, now silent for >6s" -- lastByteMs()!=0 rules out a sensor
-        // that was simply never connected, so we don't hammer commands at an
-        // empty UART forever.
-        const bool wentSilent = !radar.connected() && radar.lastByteMs() != 0 &&
-                                (millis() - radar.lastByteMs() > 6000);
-        if (wrongMode || wentSilent) {
-            logAdd(String("Radar recovery: ") + (wentSilent ? "went silent" : "wrong output mode"));
-            // 300ms, not the 2500ms default -- this is a lightweight periodic
-            // check (every 8s), meant to retry next cycle on a miss rather
-            // than block the main loop (and the display) for up to 2.5s.
-            radar.setEngineeringMode(cfg.sensorEngineering, 300);
+        RadarLock lock;   // holds the UART for the setEngineeringMode() exchange
+                          // below, so an HTTP handler can't cut into it
+        if (lock.acquired) {
+            const bool wrongMode = radar.connected() &&
+                                   radar.haveEnergyGates() != cfg.sensorEngineering;
+            // "was alive, now silent for >6s" -- lastByteMs()!=0 rules out a
+            // sensor that was simply never connected, so we don't hammer
+            // commands at an empty UART forever.
+            const bool wentSilent = !radar.connected() && radar.lastByteMs() != 0 &&
+                                    (millis() - radar.lastByteMs() > 6000);
+            if (wrongMode || wentSilent) {
+                logAdd(String("Radar recovery: ") + (wentSilent ? "went silent" : "wrong output mode"));
+                // 300ms, not the 2500ms default -- this is a lightweight periodic
+                // check (every 8s), meant to retry next cycle on a miss rather
+                // than block the main loop (and the display) for up to 2.5s.
+                radar.setEngineeringMode(cfg.sensorEngineering, 300);
+            }
         }
     }
 
@@ -2606,7 +3109,9 @@ void loop() {
     // the once-a-second full redraw below -- a cheap direct frame edit (no
     // RTC read, no digit recompute), so the flash timing doesn't depend on
     // the 1Hz tick.
-    static bool colonBlankedThisSec = false;
+    // File-scope, not static-local: keepDisplayTicking() drives the same blink
+    // while a long sensor write has this loop blocked, and both halves of the
+    // cycle have to agree on where they are in the second.
     if (!manualMode && !btnPressed && colonOn &&
         millis() - lastTick >= 800 && !colonBlankedThisSec) {
         colonBlankedThisSec = true;
@@ -2707,6 +3212,16 @@ void loop() {
     }
 
     stepFade();
-    httpServer.handleClient();
+    // Any sensor settings request the web server parked -- see RadarJob. It
+    // runs here, in the main loop, because that is the only context allowed to
+    // spend seconds talking to the radar.
+    serviceRadarJob();
+    // No httpServer.handleClient() any more -- the async server is driven by
+    // the TCP stack, not polled from here. That is the whole point of the
+    // migration: a slow request no longer holds up this loop, and this loop no
+    // longer decides how promptly requests get answered.
     MDNS.update();
+    // Deferred restart requested by /api/cmd or a finished OTA -- see
+    // scheduleReboot(). Last thing in loop() so the current pass completes.
+    if (rebootAtMs && (long)(millis() - rebootAtMs) >= 0) ESP.restart();
 }

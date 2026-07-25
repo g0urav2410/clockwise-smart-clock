@@ -29,8 +29,9 @@ class ClockApi {
     if (pin != null && pin!.isNotEmpty) 'X-Auth-Token': pin!,
   };
 
-  Future<Map<String, dynamic>> _get(String path) async {
-    final r = await _client.get(_u(path), headers: _headers).timeout(timeout);
+  Future<Map<String, dynamic>> _get(String path, {Duration? timeoutOverride}) async {
+    final r = await _client.get(_u(path), headers: _headers)
+        .timeout(timeoutOverride ?? timeout);
     return _decode(r);
   }
 
@@ -44,6 +45,10 @@ class ClockApi {
 
   Map<String, dynamic> _decode(http.Response r) {
     if (r.statusCode == 401) throw ClockAuthException();
+    // 409 is the clock saying "the sensor is mid-exchange, ask again shortly"
+    // -- a calibration run holds it for up to two minutes. Nothing is wrong, so
+    // callers should retry rather than show a failure.
+    if (r.statusCode == 409) throw ClockBusyException();
     if (r.statusCode >= 400) {
       throw ClockApiException('HTTP ${r.statusCode}: ${r.body}');
     }
@@ -63,6 +68,19 @@ class ClockApi {
 
   /// Partial update — only the keys you pass are changed on the device.
   Future<void> setConfig(Map<String, dynamic> patch) => _post('/api/config', patch);
+
+  /// Every setting, exactly as the clock reports it — the raw map rather than a
+  /// parsed [ClockConfig], so a backup keeps fields this version of the app
+  /// doesn't know about and can still restore them later.
+  Future<Map<String, dynamic>> configRaw() => _get('/api/config');
+
+  /// The sensor's own settings, raw — same reasoning as [configRaw].
+  Future<Map<String, dynamic>> sensorConfigRaw() => _get('/api/sensor/config');
+
+  /// All 32 thresholds, raw. Reading them is 32 UART round-trips on the
+  /// clock's side, so give it room.
+  Future<Map<String, dynamic>> sensorThresholdsRaw() =>
+      _get('/api/sensor/thresholds', timeoutOverride: const Duration(seconds: 20));
 
   /// Live brightness while dragging — applies immediately on the device and is
   /// deliberately *not* persisted. Persist the final value with [setConfig].
@@ -251,6 +269,13 @@ class ClockApiException implements Exception {
 
 class ClockAuthException extends ClockApiException {
   ClockAuthException() : super('Wrong or missing PIN');
+}
+
+/// HTTP 409 — the clock is mid-exchange with the sensor (typically a
+/// calibration run, which holds it for up to two minutes). Transient by
+/// definition: retry, don't report it as a failure.
+class ClockBusyException extends ClockApiException {
+  ClockBusyException() : super('Sensor busy');
 }
 
 /// `/api/info` — identity, reachable without a PIN.
