@@ -423,6 +423,8 @@ class ClockConfig {
   final bool autoSync;
   final int oeFreq;
   final bool logo;
+  /// Minutes shown as "05" rather than with the leading digit blanked.
+  final bool zeroPad;
   final int transitionMin;
   final int gammaX100;
   final int mode;      // 0=manual 1=schedule 2=sun
@@ -477,6 +479,7 @@ class ClockConfig {
     this.autoSync = true,
     this.oeFreq = 20000,
     this.logo = true,
+    this.zeroPad = false,
     this.transitionMin = 30,
     this.gammaX100 = 180,
     this.mode = 0,
@@ -531,6 +534,7 @@ class ClockConfig {
     autoSync: j['autoSync'] != false,
     oeFreq: (j['oeFreq'] ?? 20000) as int,
     logo: j['logo'] != false,
+    zeroPad: j['zeroPad'] == true,
     tz: j['tz'] ?? 'IST-5:30',
     presenceDim: j['presenceDim'] == true,
     presenceAway: (j['presenceAway'] ?? 0) as int,

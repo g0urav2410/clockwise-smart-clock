@@ -107,6 +107,10 @@ struct Config {
     // 10kHz, clean at 1kHz.
     int  oeFreq        = 1000;
     bool logoOn        = true;  // logo LED -- was session-only via the 'g' command
+    // Minutes 0-9 as "05" rather than the leading digit blanked. Off keeps the
+    // original look; the hour can't be padded either way, its tens digit is a
+    // half-digit wired for "1" only.
+    bool zeroPadMin    = false;
     int  transitionMin = 30;    // minutes spent ramping between day and night levels
     // Linear. A gamma curve was tried to even out the dimming steps, but the
     // difference was not perceptible on this display, and it cost two bugs:
@@ -227,6 +231,7 @@ void loadConfig() {
     cfg.autoSync     = doc["autoSync"] | true;
     cfg.oeFreq       = doc["oeFreq"]   | 1000;
     cfg.logoOn       = doc["logo"]     | true;
+    cfg.zeroPadMin   = doc["zeroPad"]  | false;
     cfg.transitionMin = doc["transition"] | 30;
     cfg.gammaX100     = doc["gamma"]     | 100;
     cfg.dutyFloor     = doc["dutyFloor"] | 1;
@@ -280,6 +285,7 @@ void saveConfig() {
     doc["autoSync"]   = cfg.autoSync;
     doc["oeFreq"]     = cfg.oeFreq;
     doc["logo"]       = cfg.logoOn;
+    doc["zeroPad"]    = cfg.zeroPadMin;
     doc["transition"] = cfg.transitionMin;
     doc["gamma"]      = cfg.gammaX100;
     doc["dutyFloor"]  = cfg.dutyFloor;
@@ -995,7 +1001,14 @@ void renderAll(int h12, int m, int dd, int mo, int yr4, int dowSD) {
     // time
     if (h12 >= 10) { setSeg(H1_b); setSeg(H1_c); }
     putDigit(H2seg, h12 % 10);
-    if (m > 0) {                               // m==0 (on the hour) -> blank both minute digits, not "00"
+    if (cfg.zeroPadMin) {
+        // Always two digits, "00" through "59", the way a clock is normally
+        // read. Only the minutes can do this: the hour's tens digit is a
+        // half-digit wired for "1" alone (H1_b/H1_c), so it can show 1 or
+        // nothing -- never 0.
+        putDigit(M1seg, m / 10);
+        putDigit(M2seg, m % 10);
+    } else if (m > 0) {                        // m==0 (on the hour) -> blank both minute digits, not "00"
         // Single-digit minutes (1-9) sit in M1, next to the colon -- the same
         // "leading digit hugs the colon" convention the hour side already
         // uses (H1 blank, H2 lit, right up against the colon). Used to blank
@@ -1651,6 +1664,7 @@ void applyConfigJson(const JsonDocument &doc) {
     if (doc["tz"].is<const char*>()) strlcpy(cfg.tzPosix, doc["tz"], sizeof(cfg.tzPosix));
     bool logoChanged = doc["logo"].is<bool>() && cfg.logoOn != doc["logo"].as<bool>();
     if (doc["logo"].is<bool>())      cfg.logoOn       = doc["logo"];
+    if (doc["zeroPad"].is<bool>())   cfg.zeroPadMin   = doc["zeroPad"];
     if (doc["transition"].is<int>()) cfg.transitionMin = constrain((int)doc["transition"], 0, 240);
     // 0 is a valid value here (CIE curve), so it can't share the 100-300 clamp.
     if (doc["gamma"].is<int>()) {
@@ -1963,6 +1977,7 @@ void apiConfigGet(AsyncWebServerRequest *request) {
     doc["autoSync"]   = cfg.autoSync;
     doc["oeFreq"]     = cfg.oeFreq;
     doc["logo"]       = cfg.logoOn;
+    doc["zeroPad"]    = cfg.zeroPadMin;
     doc["transition"] = cfg.transitionMin;
     doc["gamma"]      = cfg.gammaX100;
     doc["dutyFloor"]  = cfg.dutyFloor;

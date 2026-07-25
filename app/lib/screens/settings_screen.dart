@@ -135,6 +135,44 @@ class AppearancePage extends StatelessWidget {
               ),
             ]),
           ),
+          GlassCard(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('Leading zero on minutes',
+                            style: TextStyle(fontSize: 13, color: c.title)),
+                        const SizedBox(height: 2),
+                        Text(
+                          (ctl.config?.zeroPad ?? false)
+                              ? 'Five past nine shows as  9:05'
+                              : 'Five past nine shows as  9:5',
+                          style: TextStyle(fontSize: 11, color: c.muted),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Switch(
+                    value: ctl.config?.zeroPad ?? false,
+                    onChanged: ctl.isConnected && ctl.config != null
+                        ? (v) => ctl.patchConfig({'zeroPad': v})
+                        : null,
+                  ),
+                ]),
+                const SizedBox(height: 6),
+                // Worth saying up front rather than leaving someone hunting for
+                // an hour setting that can't exist: the hour's tens digit is a
+                // half-digit wired only for "1", so it can never show a zero.
+                Text('The hour cannot be padded — its first digit is a '
+                    'half-digit that can only draw a 1.',
+                    style: TextStyle(fontSize: 11, color: c.muted)),
+              ],
+            ),
+          ),
         ],
       ),
     );

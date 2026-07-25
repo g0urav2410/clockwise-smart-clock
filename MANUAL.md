@@ -312,8 +312,11 @@ strings — both are just unambiguous formats. The display itself shows 12-hour.
 is on. It only writes the RTC when drift exceeds **2 seconds**, so repeated
 syncs do not wear the chip.
 
-Leading zeros are deliberately blanked: on the hour both minute digits go dark,
-and `:01`–`:09` drops the tens digit. This is a design choice, not a fault.
+Leading zeros on the minutes are blanked by default: on the hour both minute
+digits go dark, and `:01`–`:09` drops the tens digit. That is a design choice,
+not a fault — and it is now optional, see
+[Leading zero on minutes](#leading-zero-on-minutes). The **hour** can never be
+padded: its tens digit is a half-digit wired only for `1`.
 
 ---
 
@@ -387,6 +390,7 @@ subset to `POST /api/config`.
 | `gamma` | 100 | 0 = Even (CIE) · 100–300 = power curve |
 | `dutyFloor` | 1 | lowest non-zero PWM duty |
 | `oeFreq` | 1000 | PWM frequency in Hz |
+| `zeroPad` | Minutes as `05` rather than the leading digit blanked (hour can't be padded — half-digit) |
 | `logo` | true | logo LED |
 | `autoSync` | true | daily 03:00 NTP check |
 | `timeout` | 300 | presence timeout, seconds |
@@ -617,6 +621,19 @@ the sensor first. The app always sends it.
 
 Note the file field is **`image`**; the app sends `firmware`. Either works — the
 server takes whichever file part it's given.
+
+---
+
+### Leading zero on minutes
+
+**Settings → Appearance → Leading zero on minutes.** Off (the default), five past
+nine reads `9:5` — the single minute digit sits next to the colon and the outer
+one stays blank. On, it reads `9:05`, and the top of the hour reads `9:00`
+instead of blanking both minute digits.
+
+**The hour can't be padded.** Its tens digit isn't a full digit — the original
+clock wires only two segments there, enough to draw a `1` and nothing else. So
+`01:05` is not something this display can show, whatever the setting.
 
 ---
 

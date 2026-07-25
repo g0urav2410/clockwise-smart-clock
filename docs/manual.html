@@ -510,8 +510,11 @@ strings — both are just unambiguous formats. The display itself shows 12-hour.
 <p><strong>NTP</strong> runs at boot, on demand from the app, and daily at 03:00 if <code>autoSync</code>
 is on. It only writes the RTC when drift exceeds <strong>2 seconds</strong>, so repeated
 syncs do not wear the chip.</p>
-<p>Leading zeros are deliberately blanked: on the hour both minute digits go dark,
-and <code>:01</code>–<code>:09</code> drops the tens digit. This is a design choice, not a fault.</p>
+<p>Leading zeros on the minutes are blanked by default: on the hour both minute
+digits go dark, and <code>:01</code>–<code>:09</code> drops the tens digit. That is a design choice,
+not a fault — and it is now optional, see
+<a href="#leading-zero-on-minutes">Leading zero on minutes</a>. The <strong>hour</strong> can never be
+padded: its tens digit is a half-digit wired only for <code>1</code>.</p>
 <hr>
 <h2 id="http-api">HTTP API</h2>
 <p>Plain HTTP on port 80. If an API token is set, requests need Basic auth.</p>
@@ -705,6 +708,11 @@ subset to <code>POST /api/config</code>.</p>
 <td><code>oeFreq</code></td>
 <td>1000</td>
 <td>PWM frequency in Hz</td>
+</tr>
+<tr>
+<td><code>zeroPad</code></td>
+<td>Minutes as <code>05</code> rather than the leading digit blanked (hour can't be padded — half-digit)</td>
+<td></td>
 </tr>
 <tr>
 <td><code>logo</code></td>
@@ -1010,6 +1018,15 @@ recoverable only over USB — which, with the sensor connected, means unplugging
 the sensor first. The app always sends it.</p>
 <p>Note the file field is <strong><code>image</code></strong>; the app sends <code>firmware</code>. Either works — the
 server takes whichever file part it's given.</p>
+<hr>
+<h3 id="leading-zero-on-minutes">Leading zero on minutes</h3>
+<p><strong>Settings → Appearance → Leading zero on minutes.</strong> Off (the default), five past
+nine reads <code>9:5</code> — the single minute digit sits next to the colon and the outer
+one stays blank. On, it reads <code>9:05</code>, and the top of the hour reads <code>9:00</code>
+instead of blanking both minute digits.</p>
+<p><strong>The hour can't be padded.</strong> Its tens digit isn't a full digit — the original
+clock wires only two segments there, enough to draw a <code>1</code> and nothing else. So
+<code>01:05</code> is not something this display can show, whatever the setting.</p>
 <hr>
 <h3 id="the-name-your-router-shows">The name your router shows</h3>
 <p>The clock registers its device name with your router, so it appears in the
