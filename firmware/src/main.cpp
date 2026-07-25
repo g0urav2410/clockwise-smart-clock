@@ -1827,56 +1827,66 @@ void apiSensorConfigPost() {
         if (eng != cfg.sensorEngineering) { cfg.sensorEngineering = eng; saveConfig(); }
     }
 
-    // Permissive like the config read: enter best-effort, write, always exit.
-    radar.enableConfig(2500);
+    bool save = doc["save"] | false;
     bool wroteOk = true;
-    if (doc["engineering"].is<bool>())        wroteOk &= radar.setOutputMode(cfg.sensorEngineering);
-    if (doc["maxDistanceM"].is<float>())      wroteOk &= radar.setMaxDistanceMeters(doc["maxDistanceM"]);
-    if (doc["disappearDelaySec"].is<int>())   wroteOk &= radar.setDisappearDelaySec(doc["disappearDelaySec"]);
-    if (doc["motionThresholdDb"].is<JsonArray>()) {
-        JsonArray a = doc["motionThresholdDb"];
-        uint8_t i = 0;
-        for (JsonVariant v : a) { if (i >= 16) break; wroteOk &= radar.setMotionThresholdDb(i++, v.as<float>()); }
-    }
-    // Gate 15's micro threshold (sensor parameter 0x003F) doesn't persist via
-    // the normal setMicroThresholdDb() + saveParameters() sequence -- see
-    // persistGate15MicroThresholdDb()'s own comment and the Hi-Link support
-    // ticket referenced in LEFTOFF.md. Written apart from the other 15 gates
-    // so it never blocks their save even in the rare case it fails.
-    bool gate15MicroRequested = false;
-    float gate15MicroValue = 0;
-    if (doc["microThresholdDb"].is<JsonArray>()) {
-        JsonArray a = doc["microThresholdDb"];
-        uint8_t i = 0;
-        for (JsonVariant v : a) {
-            if (i >= 16) break;
-            if (i == 15) { gate15MicroRequested = true; gate15MicroValue = v.as<float>(); i++; continue; }
-            wroteOk &= radar.setMicroThresholdDb(i++, v.as<float>());
-        }
-    }
     bool saved = true;
-    // 8s, not the 1000ms default: committing many changed parameters to the
-    // sensor's own flash measurably takes longer than a single-gate write.
-    if (doc["save"] | false) saved = radar.saveParameters(8000);
-    radar.endConfig();
 
-    bool gate15MicroOk = true;
-    if (gate15MicroRequested) {
-        if (doc["save"] | false) {
-            gate15MicroOk = radar.persistGate15MicroThresholdDb(gate15MicroValue);   // own config session
+    // Output mode is always applied live only -- the ESP's own recovery
+    // logic in loop() re-applies cfg.sensorEngineering on every boot, so the
+    // sensor doesn't need to remember it in its own flash.
+    if (doc["engineering"].is<bool>()) {
+        radar.enableConfig(2500);
+        wroteOk &= radar.setOutputMode(cfg.sensorEngineering);
+        radar.endConfig();
+    }
+    if (doc["maxDistanceM"].is<float>()) {
+        if (save) { wroteOk &= radar.setAndSaveMaxDistanceMeters(doc["maxDistanceM"]); }
+        else { radar.enableConfig(2500); wroteOk &= radar.setMaxDistanceMeters(doc["maxDistanceM"]); radar.endConfig(); }
+    }
+    if (doc["disappearDelaySec"].is<int>()) {
+        if (save) { wroteOk &= radar.setAndSaveDisappearDelaySec(doc["disappearDelaySec"]); }
+        else { radar.enableConfig(2500); wroteOk &= radar.setDisappearDelaySec(doc["disappearDelaySec"]); radar.endConfig(); }
+    }
+
+    // Threshold arrays: saveAllThresholds() handles all 32 values (including
+    // gate 15's known flash-persistence quirk) in one call -- nothing
+    // gate-specific needs handling here. Falls back to the old per-element
+    // write for a non-standard array length (anything other than exactly 16),
+    // which saveAllThresholds() doesn't support.
+    bool haveMotion = doc["motionThresholdDb"].is<JsonArray>() && doc["motionThresholdDb"].as<JsonArray>().size() == 16;
+    bool haveMicro  = doc["microThresholdDb"].is<JsonArray>()  && doc["microThresholdDb"].as<JsonArray>().size() == 16;
+    if (haveMotion || haveMicro) {
+        float motionDb[16], microDb[16];
+        if (haveMotion) { uint8_t i = 0; for (JsonVariant v : doc["motionThresholdDb"].as<JsonArray>()) motionDb[i++] = v.as<float>(); }
+        if (haveMicro)  { uint8_t i = 0; for (JsonVariant v : doc["microThresholdDb"].as<JsonArray>())  microDb[i++]  = v.as<float>(); }
+        if (save) {
+            saved &= radar.saveAllThresholds(haveMotion ? motionDb : nullptr, haveMicro ? microDb : nullptr);
+            wroteOk &= saved;
         } else {
             radar.enableConfig(2500);
-            gate15MicroOk = radar.setMicroThresholdDb(15, gate15MicroValue);
+            if (haveMotion) for (uint8_t i = 0; i < 16; i++) wroteOk &= radar.setMotionThresholdDb(i, motionDb[i]);
+            if (haveMicro)  for (uint8_t i = 0; i < 16; i++) wroteOk &= radar.setMicroThresholdDb(i, microDb[i]);
             radar.endConfig();
         }
-        wroteOk &= gate15MicroOk;
+    } else {
+        // Non-standard array length (rare) -- old positional-from-0 behavior.
+        radar.enableConfig(2500);
+        if (doc["motionThresholdDb"].is<JsonArray>()) {
+            uint8_t i = 0;
+            for (JsonVariant v : doc["motionThresholdDb"].as<JsonArray>()) { if (i >= 16) break; wroteOk &= radar.setMotionThresholdDb(i++, v.as<float>()); }
+        }
+        if (doc["microThresholdDb"].is<JsonArray>()) {
+            uint8_t i = 0;
+            for (JsonVariant v : doc["microThresholdDb"].as<JsonArray>()) { if (i >= 16) break; wroteOk &= radar.setMicroThresholdDb(i++, v.as<float>()); }
+        }
+        if (save) saved = radar.saveParameters(8000);
+        radar.endConfig();
     }
 
     if (keys.length()) {
         String msg = "Sensor config changed: " + keys;
-        if (doc["save"] | false) msg += saved ? " (saved to sensor)" : " (SAVE FAILED)";
+        if (save) msg += saved ? " (saved to sensor)" : " (SAVE FAILED)";
         if (!wroteOk) msg += " -- write error";
-        if (gate15MicroRequested && !gate15MicroOk) msg += " -- gate 15 micro threshold write/persist failed";
         logAdd(msg);
     }
 
@@ -1912,43 +1922,33 @@ void apiSensorGatePost() {
     if (gate < 0 || gate > 15) {
         httpServer.send(400, "application/json", "{\"error\":\"gate must be 0-15\"}"); return;
     }
-    // Gate 15's micro threshold (sensor parameter 0x003F) doesn't persist via
-    // the normal setMicroThresholdDb() + saveParameters() sequence -- see
-    // persistGate15MicroThresholdDb()'s own comment and the Hi-Link support
-    // ticket referenced in LEFTOFF.md. Written apart from everything else so
-    // it never blocks the rest of this gate's save.
-    bool isGate15Micro = (gate == 15) && doc["microThresholdDb"].is<float>();
-    radar.enableConfig(2500);
+    bool save = doc["save"] | false;
     bool ok = true;
-    if (doc["motionThresholdDb"].is<float>())
-        ok &= radar.setMotionThresholdDb((uint8_t)gate, doc["motionThresholdDb"]);
-    if (doc["microThresholdDb"].is<float>() && !isGate15Micro)
-        ok &= radar.setMicroThresholdDb((uint8_t)gate, doc["microThresholdDb"]);
-    bool saved = true;
-    // 3s, not the 1000ms default: this fires after up to 32 sequential UART
-    // round-trips already happened in this same config-mode session (one per
-    // gate threshold), so the sensor can be slower to ACK the save command
-    // than it would be right after entering config mode fresh.
-    if (doc["save"] | false) saved = radar.saveParameters(3000);
-    radar.endConfig();
-
-    if (isGate15Micro) {
-        if (doc["save"] | false) {
-            ok &= radar.persistGate15MicroThresholdDb(doc["microThresholdDb"]);
-        } else {
-            radar.enableConfig(2500);
-            ok &= radar.setMicroThresholdDb(15, doc["microThresholdDb"]);
-            radar.endConfig();
-        }
+    if (save) {
+        // setAndSaveMotionThresholdDb()/setAndSaveMicroThresholdDb() each do
+        // their own set-and-persist in one call (including routing gate 15's
+        // micro threshold through its own known-quirk workaround
+        // automatically) -- nothing gate-15-specific needs handling here.
+        if (doc["motionThresholdDb"].is<float>())
+            ok &= radar.setAndSaveMotionThresholdDb((uint8_t)gate, doc["motionThresholdDb"]);
+        if (doc["microThresholdDb"].is<float>())
+            ok &= radar.setAndSaveMicroThresholdDb((uint8_t)gate, doc["microThresholdDb"]);
+    } else {
+        // Live-only: no persistence attempted, so no quirk to route around.
+        radar.enableConfig(2500);
+        if (doc["motionThresholdDb"].is<float>())
+            ok &= radar.setMotionThresholdDb((uint8_t)gate, doc["motionThresholdDb"]);
+        if (doc["microThresholdDb"].is<float>())
+            ok &= radar.setMicroThresholdDb((uint8_t)gate, doc["microThresholdDb"]);
+        radar.endConfig();
     }
 
     String msg = "Gate " + String(gate) + " threshold changed";
-    if (doc["save"] | false) msg += saved ? " (saved to sensor)" : " (SAVE FAILED)";
-    if (!ok) msg += " -- write error";
+    if (save) msg += ok ? " (saved to sensor)" : " (SAVE FAILED)";
     logAdd(msg);
 
     String out = String("{\"ok\":") + (ok ? "true" : "false") +
-                 ",\"saved\":" + (saved ? "true" : "false") + "}";
+                 ",\"saved\":" + (ok ? "true" : "false") + "}";
     httpServer.send(200, "application/json", out);
 }
 
