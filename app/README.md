@@ -61,9 +61,9 @@ and falls back to sweeping the phone's /24 for anything answering `/api/info`
 You can also just type the IP.
 
 **Brand-new clock (no saved WiFi):** it opens its own network,
-`Clockwise-Setup`, with a built-in browser setup page — the app is not involved
+`Clockwise`, with a built-in browser setup page — the app is not involved
 in first-time WiFi setup.
-1. Join `Clockwise-Setup` from your phone's WiFi settings.
+1. Join `Clockwise` from your phone's WiFi settings.
 2. A setup page opens automatically (or browse to any site). Pick your WiFi,
    and optionally set an App PIN there — the PIN can *only* be set here.
 3. Once the clock is on your network, come back to the app and scan to add it.

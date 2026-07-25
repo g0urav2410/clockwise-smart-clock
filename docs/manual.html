@@ -824,7 +824,43 @@ it works regardless of sensor/debug-console mode.</p>
 <p><strong>What's logged</strong>: boot (with reset reason), NTP sync results, calibration
 start/result, sensor auto-recovery, WiFi connect/disconnect, and any settings
 change (which keys changed, not values — passwords live in the same payloads).
-It is <em>not</em> a full mirror of the physical USB console's continuous output
+<strong>WiFi drops</strong> get one line when the connection goes, one when it returns, with
+how long it was away — not one per retry. The SDK re-announces a disconnection
+every few seconds until it reconnects, and logging each of those used to fill
+the 40-entry buffer from a single brief outage, discarding the history you'd
+actually want.</p>
+<p>The reason is named rather than numbered. The ones worth recognising:</p>
+<table>
+<thead>
+<tr>
+<th>Message</th>
+<th>Means</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>lost contact with the router (weak signal?)</td>
+<td>The router stopped being heard. Usually signal strength — the most common by far</td>
+</tr>
+<tr>
+<td>network not found</td>
+<td>Out of range, or the router is off</td>
+</tr>
+<tr>
+<td>wrong WiFi password</td>
+<td>The saved password no longer works</td>
+</tr>
+<tr>
+<td>router ended the session</td>
+<td>The router chose to disconnect it — typical of band steering or mesh roaming, not a fault at the clock's end</td>
+</tr>
+<tr>
+<td>router sent reason N</td>
+<td>An 802.11 code the ESP8266 doesn't name. It came from the router, so look there</td>
+</tr>
+</tbody>
+</table>
+<p>It is <em>not</em> a full mirror of the physical USB console's continuous output
 (the per-second tick log, etc.) — those exist behind <code>serialDebug</code> specifically
 because writing to Serial at all sends bytes out on the wire the sensor's RX
 listens on, so most of that output is intentionally suppressed while the
@@ -975,6 +1011,16 @@ the sensor first. The app always sends it.</p>
 <p>Note the file field is <strong><code>image</code></strong>; the app sends <code>firmware</code>. Either works — the
 server takes whichever file part it's given.</p>
 <hr>
+<h3 id="the-name-your-router-shows">The name your router shows</h3>
+<p>The clock registers its device name with your router, so it appears in the
+router's client list as the name you set in the app rather than <code>ESP_&lt;chipid&gt;</code>.
+Letters, digits and hyphens only — anything else becomes a hyphen, so "My Clock"
+registers as <code>My-Clock</code>.</p>
+<p>That name is sent when the clock joins the network, so <strong>renaming takes effect
+on the next restart</strong>, not immediately. Routers also cache what they were told,
+so one may keep showing the old name until its lease expires; removing the
+device from the router's list clears that at once.</p>
+<hr>
 <h2 id="location-and-timezone">Location and timezone</h2>
 <p>One setting, in <strong>Settings → Device → Location &amp; timezone</strong>, because the two
 have to agree: the timezone decides what time is displayed, the coordinates
@@ -1062,7 +1108,7 @@ it):</p>
 </tr>
 <tr>
 <td><code>3 rE</code> … <code>7 rE</code>, with <code>Con</code> on the year digits</td>
-<td><strong>WiFi reset.</strong> Clears the saved network and reboots into the <code>Clockwise-Setup</code> portal, same as first-time setup</td>
+<td><strong>WiFi reset.</strong> Clears the saved network and reboots into the <code>Clockwise</code> portal, same as first-time setup</td>
 </tr>
 <tr>
 <td><code>8 Fr</code>, with <code>CLr</code> on the year digits</td>

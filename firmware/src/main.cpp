@@ -324,6 +324,9 @@ AsyncWebServer httpServer(80);
 // connection mid-reply and the client sees a failure for an action that
 // succeeded. Both /api/cmd {"cmd":"reboot"} and the OTA handler set this
 // instead, which restarts a moment later from the main loop.
+// Whether the WiFi drop has already been logged -- see the disconnect handler.
+bool wifiWasDown = false;
+unsigned long wifiDownSinceMs = 0;
 unsigned long rebootAtMs = 0;
 void scheduleReboot(unsigned long inMs = 400) { rebootAtMs = millis() + inMs; }
 String lastSyncStr = "Never";
@@ -1206,7 +1209,7 @@ align-items:center;justify-content:center;box-shadow:0 0 40px -6px rgba(52,211,1
 <p class="hint">Set a PIN and the app will need it to connect - this is the only place it can be set. Leave blank on a home network.</p></div></div></div></div>
 <p class="err" id="er">Couldn't connect. Check the password and try again.</p>
 <button class="go" id="go" disabled><span id="gt">Select a network</span></button>
-<p class="ft">Connected to <b>Clockwise-Setup</b><br>Brightness, timezone and the rest live in the app.</p></div>
+<p class="ft">Connected to <b>Clockwise</b><br>Brightness, timezone and the rest live in the app.</p></div>
 <div class="done" id="dn"><div class="rg"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg></div>
 <h2 id="dh">You're all set</h2><p>The clock is joining your network. It'll show up in the app in a moment.</p><p id="dloc" class="hint"></p></div>
 <script>
@@ -1273,6 +1276,57 @@ fetch('/connect',{method:'POST',headers:{'Content-Type':'application/x-www-form-
 skel();scan();
 </script></body></html>)PORTAL";
 
+// Names the SDK's disconnect reason, because a bare number in the log is no
+// use to whoever's reading it. Only the codes that actually turn up on a home
+// network are named; the rest are 802.11 minutiae and keep their number.
+// Beacon timeout is by far the most common and the most misread -- it means the
+// router stopped being *heard*, which is usually signal strength rather than
+// anything wrong with the clock.
+String wifiReasonText(int reason) {
+    switch (reason) {
+        case WIFI_DISCONNECT_REASON_BEACON_TIMEOUT:         return "lost contact with the router (weak signal?)";
+        case WIFI_DISCONNECT_REASON_NO_AP_FOUND:            return "network not found";
+        case WIFI_DISCONNECT_REASON_AUTH_FAIL:              return "wrong WiFi password";
+        case WIFI_DISCONNECT_REASON_ASSOC_FAIL:             return "router refused the connection";
+        case WIFI_DISCONNECT_REASON_HANDSHAKE_TIMEOUT:      return "security handshake timed out";
+        case WIFI_DISCONNECT_REASON_4WAY_HANDSHAKE_TIMEOUT: return "password exchange timed out";
+        case WIFI_DISCONNECT_REASON_ASSOC_LEAVE:            return "router disconnected us";
+        case WIFI_DISCONNECT_REASON_ASSOC_EXPIRE:           return "router dropped an idle connection";
+        case WIFI_DISCONNECT_REASON_AUTH_EXPIRE:            return "router expired our session";
+        case WIFI_DISCONNECT_REASON_ASSOC_TOOMANY:          return "router is full";
+        // 802.11 reason 37, which the SDK doesn't define -- it comes straight
+        // from the router. Turns up on routers doing band-steering or mesh
+        // hand-off, and when one decides to drop a client it considers idle or
+        // weak. Named because it's otherwise indistinguishable from a fault at
+        // this end, and it isn't one.
+        case 37:                                            return "router ended the session (band steering / roaming?)";
+        // Anything else is a raw 802.11 code the SDK passes through. Say where
+        // it came from, so a number nobody recognises still points somewhere.
+        default:                                            return "router sent reason " + String(reason);
+    }
+}
+
+// The name the router shows in its client list. Without setting this the
+// ESP8266 registers its SDK default, "ESP_<chipid>" -- so a clock named in the
+// app still appeared on the network as ESP_F8E1C5, which is no help at all when
+// you're looking for it among thirty other devices.
+//
+// DHCP hostnames are letters, digits and hyphens only, so anything else in the
+// device name becomes a hyphen. Falls back to the mDNS-style name if that
+// leaves nothing usable.
+String wifiHostname() {
+    String h;
+    for (const char *p = cfg.deviceName; *p; ++p) {
+        char c = *p;
+        if (isalnum((unsigned char)c)) h += c;
+        else if (h.length() && h[h.length() - 1] != '-') h += '-';
+    }
+    while (h.length() && h[h.length() - 1] == '-') h.remove(h.length() - 1);
+    if (h.length() == 0) return "clockwise-" + String(ESP.getChipId(), HEX);
+    if (h.length() > 30) h = h.substring(0, 30);
+    return h;
+}
+
 // Try saved credentials only -- never opens the portal. Used at boot and by
 // ntpSync.
 //
@@ -1285,6 +1339,9 @@ skel();scan();
 bool wifiTryConnect(uint32_t ms = 15000) {
     if (WiFi.status() == WL_CONNECTED) return true;
     WiFi.mode(WIFI_STA);
+    // Must be set before begin() -- it goes out in the DHCP request, so a later
+    // change only takes effect on the next connection (i.e. after a reboot).
+    WiFi.hostname(wifiHostname());
 
     bool adopting = false;
     if (strlen(cfg.wifiSsid) > 0) {
@@ -1366,9 +1423,9 @@ static String pSsid, pPass, pPin, pTz, pCity;
 static bool pGeoOk = false;
 
 bool runSetupPortal(uint32_t timeoutSec) {
-    Serial.println("Opening Clockwise-Setup portal");
+    Serial.println("Opening Clockwise portal");
     WiFi.mode(WIFI_AP_STA);
-    WiFi.softAP("Clockwise-Setup");
+    WiFi.softAP("Clockwise");
     IPAddress apIP = WiFi.softAPIP();
     DNSServer dns;
     dns.start(53, "*", apIP);          // catch-all DNS so any URL pops the portal
@@ -1948,6 +2005,12 @@ void apiNamePost(AsyncWebServerRequest *request, JsonDocument &doc) {
     strlcpy(cfg.deviceName, doc["name"], sizeof(cfg.deviceName));
     saveConfig();
     MDNS.addServiceTxt("http", "tcp", "name", cfg.deviceName);
+    // The router's client list shows the DHCP hostname, which is sent when the
+    // connection is made -- so renaming only changes what the router displays
+    // after the next reconnect. Said plainly here rather than leaving someone
+    // wondering why the old name is still showing.
+    logAdd("Renamed to '" + String(cfg.deviceName) +
+           "' (network name changes on next restart)");
     request->send(200, "application/json", "{\"ok\":true}");
 }
 
@@ -2679,11 +2742,26 @@ void setup() {
     Wire.begin(PIN_SDA, PIN_SCL); Wire.setClock(100000); delay(100);
 
     loadConfig();
+    // Log the transitions, not every retry. The SDK re-fires the disconnect
+    // event every couple of seconds for as long as it can't get back on, so one
+    // brief outage used to write dozens of identical lines and push everything
+    // else out of the log's ring buffer -- exactly when you'd want the history
+    // that was in there. One line when it drops, one when it returns, with how
+    // long it was away.
     wifiGotIpHandler = WiFi.onStationModeGotIP([](const WiFiEventStationModeGotIP &e) {
-        logAdd("WiFi connected, IP " + e.ip.toString());
+        if (wifiWasDown) {
+            wifiWasDown = false;
+            logAdd("WiFi reconnected after " + String((millis() - wifiDownSinceMs) / 1000) +
+                   "s, IP " + e.ip.toString());
+        } else {
+            logAdd("WiFi connected, IP " + e.ip.toString());
+        }
     });
     wifiDisconnectedHandler = WiFi.onStationModeDisconnected([](const WiFiEventStationModeDisconnected &e) {
-        logAdd("WiFi disconnected (reason " + String((int)e.reason) + ")");
+        if (wifiWasDown) return;   // already reported; the SDK is just retrying
+        wifiWasDown = true;
+        wifiDownSinceMs = millis();
+        logAdd("WiFi disconnected: " + wifiReasonText((int)e.reason));
     });
     lastPresenceMs = millis();   // grace period -- don't dim before the radar's had a chance to see anyone
     brightness = cfg.manualPct;

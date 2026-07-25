@@ -110,7 +110,7 @@ pio run -t upload       # flash over USB
 > times out. Pull the sensor's power (or just its **T** wire) and reconnect
 > afterwards. With the sensor attached, OTA is the only way to flash.
 
-After the first flash, connect to the **`Clockwise-Setup`** WiFi network the clock
+After the first flash, connect to the **`Clockwise`** WiFi network the clock
 broadcasts and follow the setup page to join your WiFi and set an optional PIN.
 
 Later updates go over the air (OTA) from the app, or with `curl` — see the

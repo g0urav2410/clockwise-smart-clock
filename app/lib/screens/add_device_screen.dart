@@ -8,7 +8,7 @@ import '../widgets/clock_card.dart';
 
 /// Adds a clock that's already on your WiFi: scan for it, or type its address.
 /// A brand-new clock is set up through its own browser portal (join the
-/// `Clockwise-Setup` network), not from here.
+/// `Clockwise` network), not from here.
 class AddDeviceScreen extends StatefulWidget {
   const AddDeviceScreen({super.key});
   @override
@@ -104,7 +104,7 @@ class _AddDeviceScreenState extends State<AddDeviceScreen> {
                 const SizedBox(height: 4),
                 Text(
                   'A clock with no saved WiFi opens its own network, '
-                  '"Clockwise-Setup". Join it from your phone\'s WiFi settings '
+                  '"Clockwise". Join it from your phone\'s WiFi settings '
                   'and a setup page opens in your browser — choose your WiFi '
                   'there. Once it\'s online, come back here and scan.',
                   style: TextStyle(fontSize: 11, color: c.muted),

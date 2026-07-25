@@ -460,6 +460,22 @@ it works regardless of sensor/debug-console mode.
 **What's logged**: boot (with reset reason), NTP sync results, calibration
 start/result, sensor auto-recovery, WiFi connect/disconnect, and any settings
 change (which keys changed, not values — passwords live in the same payloads).
+**WiFi drops** get one line when the connection goes, one when it returns, with
+how long it was away — not one per retry. The SDK re-announces a disconnection
+every few seconds until it reconnects, and logging each of those used to fill
+the 40-entry buffer from a single brief outage, discarding the history you'd
+actually want.
+
+The reason is named rather than numbered. The ones worth recognising:
+
+| Message | Means |
+|---|---|
+| lost contact with the router (weak signal?) | The router stopped being heard. Usually signal strength — the most common by far |
+| network not found | Out of range, or the router is off |
+| wrong WiFi password | The saved password no longer works |
+| router ended the session | The router chose to disconnect it — typical of band steering or mesh roaming, not a fault at the clock's end |
+| router sent reason N | An 802.11 code the ESP8266 doesn't name. It came from the router, so look there |
+
 It is *not* a full mirror of the physical USB console's continuous output
 (the per-second tick log, etc.) — those exist behind `serialDebug` specifically
 because writing to Serial at all sends bytes out on the wire the sensor's RX
@@ -604,6 +620,20 @@ server takes whichever file part it's given.
 
 ---
 
+### The name your router shows
+
+The clock registers its device name with your router, so it appears in the
+router's client list as the name you set in the app rather than `ESP_<chipid>`.
+Letters, digits and hyphens only — anything else becomes a hyphen, so "My Clock"
+registers as `My-Clock`.
+
+That name is sent when the clock joins the network, so **renaming takes effect
+on the next restart**, not immediately. Routers also cache what they were told,
+so one may keep showing the old name until its lease expires; removing the
+device from the router's list clears that at once.
+
+---
+
 ## Location and timezone
 
 One setting, in **Settings → Device → Location & timezone**, because the two
@@ -697,7 +727,7 @@ it):
   | Display | Let go here |
   |---|---|
   | `1`, `2` | Nothing happens |
-  | `3 rE` … `7 rE`, with `Con` on the year digits | **WiFi reset.** Clears the saved network and reboots into the `Clockwise-Setup` portal, same as first-time setup |
+  | `3 rE` … `7 rE`, with `Con` on the year digits | **WiFi reset.** Clears the saved network and reboots into the `Clockwise` portal, same as first-time setup |
   | `8 Fr`, with `CLr` on the year digits | **Factory reset.** Also wipes every setting (brightness, schedule, sun location, PIN) back to defaults |
   | `15 no` | Nothing — cancelled |
 
