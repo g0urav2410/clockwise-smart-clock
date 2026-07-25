@@ -1592,9 +1592,10 @@ void apiState() {
     }
     doc["brightness"]    = brightness;
     doc["presence"]      = presenceDetected;
-    doc["sensorConnected"] = radar.connected();
-    doc["sensorMoving"]    = radar.isMoving();
-    doc["sensorDistCm"]    = radar.distanceCm();
+    auto sensorReading   = radar.read();
+    doc["sensorConnected"] = sensorReading.connected;
+    doc["sensorMoving"]    = sensorReading.moving;
+    doc["sensorDistCm"]    = sensorReading.distanceCm;
     doc["presenceDimActive"] = presenceDimActive;
     doc["lastSync"]      = lastSyncStr;
     doc["rssi"]          = WiFi.RSSI();
@@ -1719,11 +1720,12 @@ void apiCmdPost() {
 void apiSensorGet() {
     if (!apiAuthOK()) return apiUnauthorized();
     JsonDocument doc;
-    doc["connected"]   = radar.connected();
-    doc["presence"]    = radar.presence();
-    doc["moving"]      = radar.isMoving();
-    doc["still"]       = radar.isStill();
-    doc["distanceCm"]  = radar.distanceCm();
+    auto r = radar.read();
+    doc["connected"]   = r.connected;
+    doc["presence"]    = r.presence;
+    doc["moving"]      = r.moving;
+    doc["still"]       = r.still;
+    doc["distanceCm"]  = r.distanceCm;
     doc["engineering"] = radar.haveEnergyGates();
     // Diagnostics: is the module transmitting at all, regardless of parsing?
     doc["bytesReceived"]  = radar.bytesReceived();
@@ -1834,11 +1836,8 @@ void apiSensorConfigPost() {
     // Output mode is always applied live only -- the ESP's own recovery
     // logic in loop() re-applies cfg.sensorEngineering on every boot, so the
     // sensor doesn't need to remember it in its own flash.
-    if (doc["engineering"].is<bool>()) {
-        radar.enableConfig(2500);
-        wroteOk &= radar.setOutputMode(cfg.sensorEngineering);
-        radar.endConfig();
-    }
+    if (doc["engineering"].is<bool>())
+        wroteOk &= radar.setEngineeringMode(cfg.sensorEngineering);
     if (doc["maxDistanceM"].is<float>()) {
         if (save) { wroteOk &= radar.setAndSaveMaxDistanceMeters(doc["maxDistanceM"]); }
         else { radar.enableConfig(2500); wroteOk &= radar.setMaxDistanceMeters(doc["maxDistanceM"]); radar.endConfig(); }
@@ -2062,10 +2061,11 @@ void mqttPublishState() {
     mqtt.publish("clock/dim",        cfg.presenceDimEnabled ? "ON" : "OFF", true);
     // Radar signals -- the useful ones for automations (the raw energy gates
     // stay in the app; see the plan). distance is metres, blanked when clear.
+    auto mqttReading = radar.read();
     mqtt.publish("clock/presence",   presenceDetected ? "ON" : "OFF");
-    mqtt.publish("clock/moving",     radar.isMoving() ? "ON" : "OFF");
-    mqtt.publish("clock/still",      radar.isStill() ? "ON" : "OFF");
-    mqtt.publish("clock/distance",   presenceDetected ? String(radar.distanceCm() / 100.0, 2).c_str() : "0");
+    mqtt.publish("clock/moving",     mqttReading.moving ? "ON" : "OFF");
+    mqtt.publish("clock/still",      mqttReading.still ? "ON" : "OFF");
+    mqtt.publish("clock/distance",   presenceDetected ? String(mqttReading.distanceCm / 100.0, 2).c_str() : "0");
     mqtt.publish("clock/lastsync",   lastSyncStr.c_str(), true);
     mqtt.publish("clock/rssi",       String(WiFi.RSSI()).c_str());
     mqtt.publish("clock/uptime",     String(millis() / 60000).c_str());
@@ -2582,9 +2582,10 @@ void loop() {
                                 (millis() - radar.lastByteMs() > 6000);
         if (wrongMode || wentSilent) {
             logAdd(String("Radar recovery: ") + (wentSilent ? "went silent" : "wrong output mode"));
-            radar.enableConfig(300);
-            radar.setOutputMode(cfg.sensorEngineering);
-            radar.endConfig(300);
+            // 300ms, not the 2500ms default -- this is a lightweight periodic
+            // check (every 8s), meant to retry next cycle on a miss rather
+            // than block the main loop (and the display) for up to 2.5s.
+            radar.setEngineeringMode(cfg.sensorEngineering, 300);
         }
     }
 
