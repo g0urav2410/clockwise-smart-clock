@@ -415,6 +415,24 @@ bool wifiAlertActive = false;
 // HLK-LD2402 presence radar, on hardware Serial (RX/TX) -- see LD2402.h.
 LD2402 radar;
 bool presenceDetected = false;   // mirrors radar.presence(), updated every loop()
+
+// Non-blocking calibration state, driven from loop() (see the polling block
+// near the bottom of loop()) instead of one long blocking HTTP handler --
+// that old approach tied up the ESP8266's single-request web server AND froze
+// renderAll()/MQTT/NTP for up to 120s, since they all live in the same loop()
+// as httpServer.handleClient(). Now apiSensorCalibratePost() just kicks this
+// off and returns instantly; apiSensorCalibrateProgressGet() reports whatever
+// loop() has last learned, also instantly.
+bool calRunning = false;
+bool calDone = false;         // true once running finished (success or not)
+uint8_t calPercent = 0;
+bool calGotAnyProgress = false;
+uint8_t calConsecutiveMisses = 0;
+unsigned long calLastPollMs = 0;
+unsigned long calStartMs = 0;   // 120s backstop, see apiSensorCalibratePost's comment
+bool calGotInterference = false;
+bool calInterference = false;
+uint16_t calInterferenceGates = 0;
 // The once-a-second tick log. Only ever prints when cfg.serialDebug is on
 // (the console mode) -- in sensor mode the UART's TX must stay quiet (it's the
 // sensor's RX). Defaults true so debug mode shows ticks immediately; 'l'
@@ -1796,13 +1814,12 @@ void apiSensorConfigPost() {
     JsonDocument doc;
     if (deserializeJson(doc, httpServer.arg("plain"))) { httpServer.send(400, "application/json", "{\"error\":\"bad json\"}"); return; }
 
+    String keys;
     if (doc.size() > 0) {
-        String keys;
         for (JsonPairConst kv : doc.as<JsonObjectConst>()) {
             if (keys.length()) keys += ", ";
             keys += kv.key().c_str();
         }
-        logAdd("Sensor config changed: " + keys + (doc["save"] | false ? " (saved to sensor)" : ""));
     }
 
     if (doc["engineering"].is<bool>()) {
@@ -1812,23 +1829,58 @@ void apiSensorConfigPost() {
 
     // Permissive like the config read: enter best-effort, write, always exit.
     radar.enableConfig(2500);
-    if (doc["engineering"].is<bool>())        radar.setOutputMode(cfg.sensorEngineering);
-    if (doc["maxDistanceM"].is<float>())      radar.setMaxDistanceMeters(doc["maxDistanceM"]);
-    if (doc["disappearDelaySec"].is<int>())   radar.setDisappearDelaySec(doc["disappearDelaySec"]);
+    bool wroteOk = true;
+    if (doc["engineering"].is<bool>())        wroteOk &= radar.setOutputMode(cfg.sensorEngineering);
+    if (doc["maxDistanceM"].is<float>())      wroteOk &= radar.setMaxDistanceMeters(doc["maxDistanceM"]);
+    if (doc["disappearDelaySec"].is<int>())   wroteOk &= radar.setDisappearDelaySec(doc["disappearDelaySec"]);
     if (doc["motionThresholdDb"].is<JsonArray>()) {
         JsonArray a = doc["motionThresholdDb"];
         uint8_t i = 0;
-        for (JsonVariant v : a) { if (i >= 16) break; radar.setMotionThresholdDb(i++, v.as<float>()); }
+        for (JsonVariant v : a) { if (i >= 16) break; wroteOk &= radar.setMotionThresholdDb(i++, v.as<float>()); }
     }
+    // Gate 15's micro threshold (sensor parameter 0x003F) is written apart
+    // from the other 15 -- confirmed via direct protocol-level testing (see
+    // the Hi-Link bug report in LEFTOFF.md) that the sensor's own firmware
+    // rejects the flash-save command whenever 0x003F was written in the same
+    // config session, even though the write itself succeeds live and every
+    // other parameter (including gate 15's own motion threshold) saves fine.
+    // Writing it in a separate session, after the real save below, keeps it
+    // applying live without dragging the other 31 values' save down with it.
+    bool gate15MicroRequested = false;
+    float gate15MicroValue = 0;
     if (doc["microThresholdDb"].is<JsonArray>()) {
         JsonArray a = doc["microThresholdDb"];
         uint8_t i = 0;
-        for (JsonVariant v : a) { if (i >= 16) break; radar.setMicroThresholdDb(i++, v.as<float>()); }
+        for (JsonVariant v : a) {
+            if (i >= 16) break;
+            if (i == 15) { gate15MicroRequested = true; gate15MicroValue = v.as<float>(); i++; continue; }
+            wroteOk &= radar.setMicroThresholdDb(i++, v.as<float>());
+        }
     }
     bool saved = true;
-    if (doc["save"] | false) saved = radar.saveParameters();
+    // 8s, not the 1000ms default: committing many changed parameters to the
+    // sensor's own flash measurably takes longer than a single-gate write.
+    if (doc["save"] | false) saved = radar.saveParameters(8000);
     radar.endConfig();
-    String out = String("{\"ok\":true,\"saved\":") + (saved ? "true" : "false") + "}";
+
+    bool gate15MicroWroteOk = true;
+    if (gate15MicroRequested) {
+        radar.enableConfig(2500);
+        gate15MicroWroteOk = radar.setMicroThresholdDb(15, gate15MicroValue);
+        radar.endConfig();   // deliberately no save() here -- see comment above
+        wroteOk &= gate15MicroWroteOk;
+    }
+
+    if (keys.length()) {
+        String msg = "Sensor config changed: " + keys;
+        if (doc["save"] | false) msg += saved ? " (saved to sensor)" : " (SAVE FAILED)";
+        if (!wroteOk) msg += " -- write error";
+        if (gate15MicroRequested) msg += " -- gate 15 micro threshold applied live only (known sensor firmware limitation, does not persist to flash)";
+        logAdd(msg);
+    }
+
+    String out = String("{\"ok\":") + (wroteOk ? "true" : "false") +
+                 ",\"saved\":" + (saved ? "true" : "false") + "}";
     httpServer.send(200, "application/json", out);
 }
 
@@ -1859,34 +1911,62 @@ void apiSensorGatePost() {
     if (gate < 0 || gate > 15) {
         httpServer.send(400, "application/json", "{\"error\":\"gate must be 0-15\"}"); return;
     }
-    logAdd("Gate " + String(gate) + " threshold changed" + (doc["save"] | false ? " (saved to sensor)" : ""));
+    // Gate 15's micro threshold (sensor parameter 0x003F) is written apart
+    // from everything else and never included in the save call below -- see
+    // the matching comment in apiSensorConfigPost() / the Hi-Link bug report
+    // in LEFTOFF.md. Confirmed via direct protocol-level testing: the
+    // sensor's own firmware rejects the flash-save command whenever 0x003F
+    // was written in the same config session, even though the write itself
+    // succeeds live and every other parameter (including gate 15's own
+    // motion threshold) saves fine.
+    bool isGate15Micro = (gate == 15) && doc["microThresholdDb"].is<float>();
     radar.enableConfig(2500);
     bool ok = true;
     if (doc["motionThresholdDb"].is<float>())
         ok &= radar.setMotionThresholdDb((uint8_t)gate, doc["motionThresholdDb"]);
-    if (doc["microThresholdDb"].is<float>())
+    if (doc["microThresholdDb"].is<float>() && !isGate15Micro)
         ok &= radar.setMicroThresholdDb((uint8_t)gate, doc["microThresholdDb"]);
     bool saved = true;
-    if (doc["save"] | false) saved = radar.saveParameters();
+    // 3s, not the 1000ms default: this fires after up to 32 sequential UART
+    // round-trips already happened in this same config-mode session (one per
+    // gate threshold), so the sensor can be slower to ACK the save command
+    // than it would be right after entering config mode fresh.
+    if (doc["save"] | false) saved = radar.saveParameters(3000);
     radar.endConfig();
+
+    if (isGate15Micro) {
+        radar.enableConfig(2500);
+        ok &= radar.setMicroThresholdDb(15, doc["microThresholdDb"]);
+        radar.endConfig();   // deliberately no save() here -- see comment above
+    }
+
+    String msg = "Gate " + String(gate) + " threshold changed";
+    if (doc["save"] | false) msg += saved ? " (saved to sensor)" : " (SAVE FAILED)";
+    if (!ok) msg += " -- write error";
+    if (isGate15Micro) msg += " -- gate 15 micro threshold applied live only (known sensor firmware limitation, does not persist to flash)";
+    logAdd(msg);
+
     String out = String("{\"ok\":") + (ok ? "true" : "false") +
                  ",\"saved\":" + (saved ? "true" : "false") + "}";
     httpServer.send(200, "application/json", out);
 }
 
-// Blocking for the whole calibration run (the sensor must stay in config mode
-// throughout, or it stops) -- capped at 120s. A deliberate one-off setup
-// action, same tradeoff as OTA already blocking the clock.
+// Starts calibration and returns immediately -- the actual run (up to 120s,
+// the sensor must stay in config mode throughout or it stops) is driven from
+// loop() (see the "calRunning" block near the bottom of loop()), not this
+// handler. This used to block here for the whole run, which tied up the
+// ESP8266's single-request web server AND froze renderAll()/MQTT/NTP for up
+// to 120s, since they all live in the same loop() as httpServer.handleClient().
 //
-// Raised from the original 20s (then 60s): the reference example this library
-// ships polls calibrationProgress() with NO time cap at all (just until 100%
-// or a real comms failure), because how long the sensor's own calibration
-// takes isn't something the host can predict -- it depends on the room. Both
-// 20s and 60s cut off runs that were still legitimately progressing (seen
-// stuck at 14%, then 75%, with no communication errors at all -- the
-// consecutive-miss counter below already independently guards against a truly
-// dead link, so this outer cap only needs to be a generous backstop against
-// an endless run, not a tight budget).
+// 120s cap raised from the original 20s (then 60s): the reference example
+// this library ships polls calibrationProgress() with NO time cap at all
+// (just until 100% or a real comms failure), because how long the sensor's
+// own calibration takes isn't something the host can predict -- it depends
+// on the room. Both 20s and 60s cut off runs that were still legitimately
+// progressing (seen stuck at 14%, then 75%, with no communication errors at
+// all -- the consecutive-miss counter in loop() already independently guards
+// against a truly dead link, so this cap only needs to be a generous backstop
+// against an endless run, not a tight budget).
 void apiSensorCalibratePost() {
     if (!apiAuthOK()) return apiUnauthorized();
     JsonDocument doc;
@@ -1895,56 +1975,33 @@ void apiSensorCalibratePost() {
     uint8_t hold  = doc["hold"]    | 3;
     uint8_t micro = doc["micro"]   | 3;
 
-    // Permissive: enter config + start best-effort, then let the progress
-    // polling be the real signal. If calibration never actually started,
-    // calibrationProgress() fails immediately and we report not-ok.
-    //
-    // A single missed poll must NOT abort an otherwise-healthy run: the sensor
-    // keeps calibrating on its own regardless of whether the ESP heard the
-    // last status reply, so one dropped/garbled byte on a routine 500ms poll
-    // used to throw away real progress (e.g. stopping at "14%" when the
-    // sensor was still calibrating fine) instead of just retrying. Only give
-    // up early if several polls in a row fail -- that's a genuinely dead link,
-    // not a transient miss.
     logAdd("Calibration started (trigger=" + String(trig) + " hold=" + String(hold) + " micro=" + String(micro) + ")");
     radar.enableConfig(2500);
     radar.startCalibration(trig, hold, micro);
-    uint8_t percent = 0;
-    bool gotProgress = false;
-    uint8_t consecutiveMisses = 0;
-    unsigned long start = millis();
-    while (millis() - start < 120000) {
-        if (radar.calibrationProgress(percent)) {
-            gotProgress = true;
-            consecutiveMisses = 0;
-            if (percent >= 100) break;
-        } else if (++consecutiveMisses >= 4) {
-            break;   // ~2s of consecutive silence -- treat as genuinely gone
-        }
-        delay(500);
-    }
-    // Only meaningful once calibration actually finished -- ask while still in
-    // config mode, before endConfig() resumes the data stream.
-    bool interference = false;
-    uint16_t interferenceGates = 0;
-    bool gotInterference = false;
-    if (percent >= 100) {
-        gotInterference = radar.readCalibrationInterference(interference, interferenceGates);
-    }
-    radar.endConfig();
-    if (!gotProgress) {
-        logAdd("Calibration failed: sensor not responding");
-        httpServer.send(504, "application/json", "{\"error\":\"sensor not responding\"}");
-        return;
-    }
-    logAdd("Calibration " + String(percent >= 100 ? "complete" : "stopped") + " at " + String(percent) + "%" +
-           (gotInterference && interference ? " (interference detected)" : ""));
+    calRunning = true;
+    calDone = false;
+    calPercent = 0;
+    calGotAnyProgress = false;
+    calConsecutiveMisses = 0;
+    calGotInterference = false;
+    calStartMs = millis();
+    calLastPollMs = calStartMs;   // first poll in loop() waits one interval, same as the old delay(500) pacing
+    httpServer.send(200, "application/json", "{\"ok\":true}");
+}
+
+// Instant -- just reports whatever loop()'s calibration poll last learned.
+void apiSensorCalibrateProgressGet() {
+    if (!apiAuthOK()) return apiUnauthorized();
     JsonDocument resp;
-    resp["ok"] = percent >= 100;
-    resp["percent"] = percent;
-    if (gotInterference) {
-        resp["interference"] = interference;
-        if (interference) resp["interferenceGates"] = interferenceGates;
+    resp["running"] = calRunning;
+    resp["done"] = calDone;
+    resp["percent"] = calPercent;
+    if (calDone) {
+        resp["ok"] = calGotAnyProgress && calPercent >= 100;
+        if (calGotInterference) {
+            resp["interference"] = calInterference;
+            if (calInterference) resp["interferenceGates"] = calInterferenceGates;
+        }
     }
     String out;
     serializeJson(resp, out);
@@ -2180,6 +2237,7 @@ void setup() {
     httpServer.on("/api/log", HTTP_GET, apiLogGet);
     httpServer.on("/api/debugcmd", HTTP_POST, apiDebugCmdPost);
     httpServer.on("/api/sensor/calibrate", HTTP_POST, apiSensorCalibratePost);
+    httpServer.on("/api/sensor/calibrate/progress", HTTP_GET, apiSensorCalibrateProgressGet);
     httpServer.on("/api/sensor/autogain", HTTP_POST, apiSensorAutoGainPost);
     // No browser upload form. Registered before httpUpdater so this GET handler
     // wins (the server takes the first match), leaving only the POST the app
@@ -2443,6 +2501,12 @@ void loop() {
     // and the radar is left idle -- use it with the sensor unplugged.
     if (cfg.serialDebug) {
         handleSerialDebug();
+    } else if (calRunning) {
+        // The sensor is in config mode running calibration -- it isn't
+        // streaming normal frames, and the calibration poll below does its
+        // own direct blocking reads on the same UART. Feeding bytes into the
+        // radar's stream parser here would race with that and corrupt both,
+        // so leave the UART alone entirely until calibration finishes.
     } else {
         // Budget-capped so a noisy/floating RX can't monopolise the loop and
         // starve the display; leftover bytes are picked up next pass.
@@ -2451,6 +2515,39 @@ void loop() {
             radar.feedByte((uint8_t)Serial.read());
         }
         presenceDetected = radar.presence();
+    }
+
+    // Non-blocking calibration poll -- see the calRunning state block up top
+    // and apiSensorCalibratePost()/apiSensorCalibrateProgressGet(). Paced at
+    // 500ms like the old blocking loop was, and tolerates a few consecutive
+    // misses before giving up (the sensor keeps calibrating on its own
+    // regardless of whether the ESP heard the last status reply, so one
+    // dropped/garbled byte on a routine poll must not abort an otherwise-
+    // healthy run).
+    if (calRunning && millis() - calLastPollMs >= 500) {
+        calLastPollMs = millis();
+        uint8_t percent = 0;
+        bool finished = false;
+        if (radar.calibrationProgress(percent)) {
+            calGotAnyProgress = true;
+            calConsecutiveMisses = 0;
+            calPercent = percent;
+            if (percent >= 100) finished = true;
+        } else if (++calConsecutiveMisses >= 4) {
+            finished = true;   // ~2s of consecutive silence -- treat as genuinely gone
+        }
+        if (!finished && millis() - calStartMs >= 120000) finished = true;   // backstop
+        if (finished) {
+            if (calPercent >= 100) {
+                calGotInterference = radar.readCalibrationInterference(calInterference, calInterferenceGates);
+            }
+            radar.endConfig();
+            calRunning = false;
+            calDone = true;
+            logAdd("Calibration " + String(calPercent >= 100 ? "complete" : "stopped") + " at " + String(calPercent) + "%" +
+                   (calGotInterference && calInterference ? " (interference detected)" : ""));
+            if (!calGotAnyProgress) logAdd("Calibration failed: sensor not responding");
+        }
     }
 
     // Keeps the radar's actual report mode in sync with what's wanted --
@@ -2473,7 +2570,7 @@ void loop() {
     // left muted. On a streaming sensor a stray setOutputMode/endConfig is just
     // ignored; on a genuinely absent sensor all three are no-ops.
     static unsigned long lastRadarMaint = 0;
-    if (!cfg.serialDebug && millis() - lastRadarMaint > 8000) {   // radar paused in debug mode
+    if (!cfg.serialDebug && !calRunning && millis() - lastRadarMaint > 8000) {   // radar paused in debug mode / mid-calibration
         lastRadarMaint = millis();
         const bool wrongMode = radar.connected() &&
                                radar.haveEnergyGates() != cfg.sensorEngineering;

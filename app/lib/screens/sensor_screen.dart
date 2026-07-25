@@ -151,6 +151,7 @@ class _SensorScreenState extends State<SensorScreen> {
               liveOf: () => _live,
               engineering: _cfg!.engineering,
               onEngineeringChanged: () => _loadConfig(),
+              maxDistanceM: _cfg!.maxDistanceM,
             ),
           _SerialDebugCard(ctl: ctl),
         ],
@@ -332,12 +333,17 @@ class _ConfigCardState extends State<_ConfigCard> {
     if (api == null) return;
     setState(() => _busy = true);
     try {
-      await api.setSensorConfig({
+      final r = await api.setSensorConfig({
         'maxDistanceM': _maxDist,
         'disappearDelaySec': _delay,
         if (_motionTh.length == 16) 'motionThresholdDb': _motionTh,
         if (_microTh.length == 16) 'microThresholdDb': _microTh,
       }, save: save);
+      if (!r.ok) {
+        if (mounted) showToast(context, 'Sensor rejected the write');
+      } else if (save && !r.saved) {
+        if (mounted) showToast(context, 'Applied live, but save to sensor flash failed');
+      }
       widget.onSaved();
     } catch (e) {
       if (mounted) showToast(context, 'Failed: $e');
@@ -438,8 +444,8 @@ class _ConfigCardState extends State<_ConfigCard> {
       SizedBox(width: 38, child: Text(label, style: TextStyle(fontSize: 10, color: c.muted))),
       Expanded(
         child: Slider(
-          value: value.clamp(0.0, 60.0),
-          min: 0, max: 60,
+          value: value.clamp(0.0, 95.0),
+          min: 0, max: 95,
           onChanged: onChanged,
         ),
       ),
@@ -458,32 +464,45 @@ class _CalibrationCard extends StatefulWidget {
 class _CalibrationCardState extends State<_CalibrationCard> {
   bool _calibrating = false;
   bool _gaining = false;
+  int _calPercent = 0;
   String? _result;
 
+  // Polls the clock's non-blocking calibration status every second until it
+  // reports done -- the start call itself returns instantly (the run happens
+  // on the clock's side, in its main loop, not inside that HTTP request), so
+  // this is what actually shows live progress instead of a blind wait.
   Future<void> _calibrate() async {
     final api = widget.apiOf();
     if (api == null) return;
     widget.onBusyChanged?.call(true);
-    setState(() { _calibrating = true; _result = 'Calibrating… keep the room clear of movement — this can take up to two minutes.'; });
+    setState(() { _calibrating = true; _calPercent = 0; _result = 'Calibrating… keep the room clear of movement — this can take up to two minutes.'; });
     try {
-      final r = await api.calibrateSensor();
-      setState(() {
-        if (r['ok'] != true) {
-          _result = 'Stopped at ${r['percent']}% — try again, or check the sensor is wired.';
-          return;
-        }
-        if (r['interference'] == true) {
-          final mask = (r['interferenceGates'] as int?) ?? 0;
-          final gates = [for (var g = 0; g < 16; g++) if ((mask >> g) & 1 == 1) g];
-          final where = gates.isEmpty ? '' : ' (near ${gates.map(_gateRange).join(', ')})';
-          _result = 'Calibration complete, but detected movement in the room$where — '
-              'for best results, redo it with the room clear.';
-        } else {
-          _result = 'Calibration complete.';
-        }
-      });
+      await api.startCalibration();
+      while (mounted) {
+        await Future.delayed(const Duration(seconds: 1));
+        final p = await api.calibrationProgress();
+        if (!mounted) return;
+        setState(() => _calPercent = p.percent);
+        if (!p.done) continue;
+        setState(() {
+          if (p.ok != true) {
+            _result = 'Stopped at ${p.percent}% — try again, or check the sensor is wired.';
+            return;
+          }
+          if (p.interference == true) {
+            final mask = p.interferenceGates ?? 0;
+            final gates = [for (var g = 0; g < 16; g++) if ((mask >> g) & 1 == 1) g];
+            final where = gates.isEmpty ? '' : ' (near ${gates.map(_gateRange).join(', ')})';
+            _result = 'Calibration complete, but detected movement in the room$where — '
+                'for best results, redo it with the room clear.';
+          } else {
+            _result = 'Calibration complete.';
+          }
+        });
+        break;
+      }
     } catch (e) {
-      setState(() => _result = 'Failed: $e');
+      if (mounted) setState(() => _result = 'Failed: $e');
     } finally {
       widget.onBusyChanged?.call(false);
       if (mounted) setState(() => _calibrating = false);
@@ -523,7 +542,7 @@ class _CalibrationCardState extends State<_CalibrationCard> {
             Expanded(
               child: OutlinedButton(
                 onPressed: (_calibrating || _gaining) ? null : _calibrate,
-                child: Text(_calibrating ? 'Calibrating…' : 'Auto-calibrate'),
+                child: Text(_calibrating ? 'Calibrating… $_calPercent%' : 'Auto-calibrate'),
               ),
             ),
             const SizedBox(width: 8),
@@ -600,11 +619,13 @@ class _GateTuningCard extends StatefulWidget {
   final SensorState? Function() liveOf;
   final bool engineering;
   final VoidCallback onEngineeringChanged;
+  final double maxDistanceM;
   const _GateTuningCard({
     required this.apiOf,
     required this.liveOf,
     required this.engineering,
     required this.onEngineeringChanged,
+    required this.maxDistanceM,
   });
   @override
   State<_GateTuningCard> createState() => _GateTuningCardState();
@@ -626,7 +647,7 @@ class _GateTuningCardState extends State<_GateTuningCard> {
   // to send. Saving unchanged values is a pointless flash write.
   List<double> _savedMotion = [];
   List<double> _savedMicro = [];
-  static const double _maxDb = 80;
+  static const double _maxDb = 95;   // sensor's documented threshold range is 0-95 dB
 
   bool _gateDirty(int i) =>
       i >= _savedMotion.length || i >= _savedMicro.length ||
@@ -761,10 +782,16 @@ class _GateTuningCardState extends State<_GateTuningCard> {
     if (api == null) return;
     setState(() => _savingGate.add(i));
     try {
-      await api.setSensorGate(i, motionDb: _motion[i], microDb: _micro[i], save: true);
-      _savedMotion[i] = _motion[i];
-      _savedMicro[i] = _micro[i];
-      if (mounted) showToast(context, 'Gate $i saved');
+      final r = await api.setSensorGate(i, motionDb: _motion[i], microDb: _micro[i], save: true);
+      if (!r.ok) {
+        if (mounted) showToast(context, 'Gate $i: sensor rejected the write');
+      } else if (!r.saved) {
+        if (mounted) showToast(context, 'Gate $i applied live, but save to sensor flash failed');
+      } else {
+        _savedMotion[i] = _motion[i];
+        _savedMicro[i] = _micro[i];
+        if (mounted) showToast(context, 'Gate $i saved');
+      }
     } catch (e) {
       if (mounted) showToast(context, 'Failed: $e');
     } finally {
@@ -775,15 +802,28 @@ class _GateTuningCardState extends State<_GateTuningCard> {
   Widget _gateRow(ClockColors c, int i, {double? motionEnergy, double? microEnergy}) {
     final saving = _savingGate.contains(i);
     final dirty = _gateDirty(i);
-    return Padding(
+    // Gates starting beyond the configured max distance still stream live
+    // energy (the radar always measures its full physical range regardless
+    // of this setting), but the sensor ignores them when deciding
+    // moving/still/presence -- dim them so tuning here doesn't look like it
+    // should affect detection when it can't.
+    final outOfRange = i * _gateWidthM >= widget.maxDistanceM;
+    return Opacity(
+      opacity: outOfRange ? 0.4 : 1.0,
+      child: Padding(
       padding: const EdgeInsets.only(bottom: 10),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(children: [
-            Text('Gate $i · ${_gateRange(i)}',
-                style: TextStyle(fontSize: 12, color: c.title, fontWeight: FontWeight.w500)),
-            const Spacer(),
+            Expanded(
+              child: Text(
+                'Gate $i · ${_gateRange(i)}'
+                    '${outOfRange && !_gateRange(i).contains('beyond') ? ' (beyond max range)' : ''}',
+                style: TextStyle(fontSize: 12, color: c.title, fontWeight: FontWeight.w500),
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
             // No point offering to save a gate that hasn't actually changed
             // since it was last loaded/saved -- nothing there to write. Also
             // only in edit mode -- can't dirty a gate while just viewing.
@@ -807,6 +847,7 @@ class _GateTuningCardState extends State<_GateTuningCard> {
           _thresholdRow(c, 'Still', c.presence, microEnergy, _micro[i],
               (v) => setState(() => _micro[i] = v)),
         ],
+      ),
       ),
     );
   }

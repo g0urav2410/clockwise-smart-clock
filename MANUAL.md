@@ -483,16 +483,33 @@ On the hardware UART, engineering mode — full data. Controlled from
 | `POST /api/sensor/config` | set max distance / delay / mode / thresholds (`save:true` also commits to the sensor's flash) |
 | `GET /api/sensor/thresholds` | all 16 motion + 16 micro per-gate thresholds |
 | `POST /api/sensor/gate` | `{"gate":N, "motionThresholdDb":x, "microThresholdDb":y, "save":true}` — writes one gate without touching the other 15 |
-| `POST /api/sensor/calibrate` | auto-generate thresholds for the room |
+| `POST /api/sensor/calibrate` | start auto-generating thresholds for the room (returns instantly — see Calibrating below) |
+| `GET /api/sensor/calibrate/progress` | live status of a run started above: `running`, `done`, `percent`, and once done `ok`/`interference` |
 | `POST /api/sensor/autogain` | correct a saturated front-end |
 
 Gates are ~0.7 m distance slices, gate 0 nearest — but the sensor's own
 supported range tops out at **10.0 m** (the app clamps the max-distance slider
 there, and gate labels beyond it read "beyond 10.0m range" rather than a real
-number). Each gate has a motion threshold (moving targets) and a micro
-threshold (still / breathing). Presence-based auto-dim ("dim when empty") is
+number). Gate rows beyond the currently-configured max distance are shown
+dimmed in the app — the radar always measures its full physical range
+regardless of that setting, but only uses gates inside it when deciding
+moving/still/presence, so a dimmed gate's threshold has no effect right now.
+
+Each gate has a motion threshold (moving targets) and a micro threshold
+(still / breathing), both **0–95 dB** — matches the sensor's own documented
+parameter range exactly (both the "Per-gate thresholds (advanced)" sliders and
+the live-tuning meter's scale). Presence-based auto-dim ("dim when empty") is
 on the same screen. See the standalone
 [LD2402](https://github.com/g0urav2410/LD2402) library for the protocol.
+
+**Known sensor limitation:** gate 15's micro/still threshold (the 16th and
+farthest gate, ~10.5m+) applies live but never persists to the sensor's own
+flash — a confirmed bug in the LD2402's own firmware (v3.3.5), reported to
+Hi-Link at https://ask.hlktech.net/questions/10010000000000503. Every other
+gate and threshold, including gate 15's own motion threshold, saves normally.
+The app/firmware work around it automatically (writes it separately, doesn't
+let it block the other 31 values' save) and the device log notes it
+explicitly when it happens.
 
 **Per-gate tuning (Settings → Presence sensor)** — one card handles both
 viewing and adjusting:
@@ -524,13 +541,15 @@ and **the room needs to stay clear of movement** while it runs, or the result
 may be reported as affected by interference (the app will say which ~0.7 m
 gate). If it stops before reaching 100%, retry once the room's quiet; a
 result stuck partway despite a quiet room can mean the sensor's UART link is
-unreliable — check the wiring.
+unreliable — check the wiring. The app shows a live `Calibrating… N%` while it
+runs, and it no longer freezes the rest of the clock — the display keeps
+ticking, and other API calls (Home screen, Device log) keep working
+throughout. The one thing that does stay stale during a run is the sensor's
+own presence/moving/distance data, unavoidably — it's not streaming normal
+readings while it's in config mode calibrating.
 
 **Auto-gain** corrects a saturated front-end (typically needed once, if the
 sensor was mounted somewhere reflective) and finishes in a few seconds.
-
-Both block the clock's API while running — nothing else will respond until
-they finish or time out.
 
 ---
 

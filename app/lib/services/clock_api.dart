@@ -84,9 +84,21 @@ class ClockApi {
       SensorConfig.fromJson(await _get('/api/sensor/config'));
 
   /// Only the keys you pass are changed. `save: true` also commits to the
-  /// sensor's own flash (separate from applying it live).
-  Future<void> setSensorConfig(Map<String, dynamic> patch, {bool save = false}) =>
-      _post('/api/sensor/config', {...patch, if (save) 'save': true});
+  /// sensor's own flash (separate from applying it live). Returns whether
+  /// the write (and, if requested, the flash save) actually succeeded --
+  /// the clock accepts the HTTP request even when the sensor write fails.
+  ///
+  /// Writing all 16 gates' thresholds is up to 32 sequential UART round-trips
+  /// on the clock's side, plus entering config mode -- which is itself slow
+  /// (up to ~2.5s) while the sensor is mid-stream, exactly the case when this
+  /// is called from the live tuning screen. That easily exceeds the default
+  /// 4s client timeout even though the clock is still working, so this uses
+  /// a longer one -- same reasoning as [startCalibration]/[startAutoGain].
+  Future<({bool ok, bool saved})> setSensorConfig(Map<String, dynamic> patch, {bool save = false}) async {
+    final j = await _post('/api/sensor/config', {...patch, if (save) 'save': true},
+        timeoutOverride: const Duration(seconds: 20));
+    return (ok: j['ok'] == true, saved: j['saved'] == true);
+  }
 
   /// The 16 per-gate motion + micro thresholds, on demand (32 round-trips on
   /// the clock's side, so it's a deliberate load, not part of the settings
@@ -102,25 +114,42 @@ class ClockApi {
   /// Writes one gate's threshold(s) without touching any other gate — unlike
   /// [setSensorConfig]'s array form, which writes positionally from index 0
   /// and would zero out earlier gates if you sent a short array just to
-  /// change one. `save: true` also commits to the sensor's own flash.
-  Future<void> setSensorGate(int gate, {double? motionDb, double? microDb, bool save = false}) =>
-      _post('/api/sensor/gate', {
-        'gate': gate,
-        if (motionDb != null) 'motionThresholdDb': motionDb,
-        if (microDb != null) 'microThresholdDb': microDb,
-        if (save) 'save': true,
-      });
+  /// change one. `save: true` also commits to the sensor's own flash. Returns
+  /// whether the write (and, if requested, the flash save) actually
+  /// succeeded -- the clock accepts the HTTP request even when the sensor
+  /// write fails.
+  Future<({bool ok, bool saved})> setSensorGate(int gate, {double? motionDb, double? microDb, bool save = false}) async {
+    final j = await _post('/api/sensor/gate', {
+      'gate': gate,
+      if (motionDb != null) 'motionThresholdDb': motionDb,
+      if (microDb != null) 'microThresholdDb': microDb,
+      if (save) 'save': true,
+    });
+    return (ok: j['ok'] == true, saved: j['saved'] == true);
+  }
 
-  /// Blocks for the whole calibration run (up to ~120s on the clock's side --
-  /// the sensor's own datasheet gives no fixed duration for threshold
-  /// generation, it depends on the room, so the firmware doesn't cut it off
-  /// early -- plus enter/exit-config-mode overhead). The default 4s client
-  /// timeout used everywhere else would abort this long before the clock is
-  /// done, which looked like a sensor error but was really just the app
-  /// giving up too early.
-  Future<Map<String, dynamic>> calibrateSensor({int trigger = 3, int hold = 3, int micro = 3}) =>
-      _post('/api/sensor/calibrate', {'trigger': trigger, 'hold': hold, 'micro': micro},
-          timeoutOverride: const Duration(seconds: 125));
+  /// Starts calibration and returns as soon as the clock has kicked it off --
+  /// the run itself (up to ~120s; the sensor's own datasheet gives no fixed
+  /// duration for threshold generation, it depends on the room) happens in
+  /// the background on the clock's side. Poll [calibrationProgress] for live
+  /// status instead of waiting on this call.
+  Future<void> startCalibration({int trigger = 3, int hold = 3, int micro = 3}) =>
+      _post('/api/sensor/calibrate', {'trigger': trigger, 'hold': hold, 'micro': micro});
+
+  /// Live status of a calibration run started with [startCalibration] --
+  /// instant, safe to poll every second or two while `running` is true.
+  Future<({bool running, bool done, int percent, bool? ok, bool? interference, int? interferenceGates})>
+      calibrationProgress() async {
+    final j = await _get('/api/sensor/calibrate/progress');
+    return (
+      running: j['running'] == true,
+      done: j['done'] == true,
+      percent: (j['percent'] ?? 0) as int,
+      ok: j['ok'] as bool?,
+      interference: j['interference'] as bool?,
+      interferenceGates: j['interferenceGates'] as int?,
+    );
+  }
 
   /// Same story as calibrateSensor -- worst case ~11.5s on the clock's side.
   Future<Map<String, dynamic>> autoGainSensor() =>
