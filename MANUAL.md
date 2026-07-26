@@ -348,11 +348,12 @@ at all, **413** body too large.
  "sunElev":17.83,"sunPct":15,"brightness":15,"presence":false,
  "lastSync":"2026-07-18 19:21:51 Sat","rssi":-65,"uptime":90,
  "mqttConnected":false,"manualMode":false,
- "freeHeap":31992,"heapFragPct":2,"loopHz":18428}
+ "freeHeap":31992,"heapFragPct":2,"maxFreeBlock":31480,"loopHz":18428}
 ```
 
-`manualMode`/`freeHeap`/`heapFragPct`/`loopHz` are device-health/state fields
-added 2026-07-24 — see [Device health](#device-health).
+`manualMode`/`freeHeap`/`heapFragPct`/`maxFreeBlock`/`loopHz` are
+device-health/state fields — see [Device health](#device-health).
+`maxFreeBlock` was added in firmware 0.3.1; older firmware omits it.
 
 `/api/brightness` sets the light immediately without saving, and holds off the
 scheduler for a few seconds so a preview isn't instantly overwritten. Use it for
@@ -435,7 +436,8 @@ closest useful equivalent, shown in **Settings → Device → Device health**:
 | Field | Meaning |
 |---|---|
 | Free memory | RAM headroom. Steadily shrinking over days/weeks would mean a leak — a single reading swinging around minute to minute is normal and not the same thing. |
-| Memory fragmentation | How chopped-up the free RAM is, as a %. A live, noisy snapshot (bounces with whatever the clock is doing at that instant) — watch free memory over time instead if actually worried. |
+| Memory fragmentation | How chopped-up the free RAM is, as a %. A live, noisy snapshot (bounces with whatever the clock is doing at that instant). It's derived from the two numbers either side of it rather than measured on its own, so prefer *Largest free block* when actually investigating. |
+| Largest free block | The biggest single run of free bytes, and the number that really decides whether the next allocation succeeds. Free memory can look comfortable while being scattered into holes too small to use — if this figure falls while free memory holds steady, that's fragmentation for real. Firmware 0.3.1+. |
 | Main loop rate | How many times/sec the firmware's main loop completes. The closest thing to "how busy is it" — dips while the firmware is mid-exchange with the sensor (a settings read, a threshold save) or during an OTA. Serving HTTP no longer affects it: the web server is asynchronous. |
 | CPU speed | Fixed setting (80/160MHz), not a live load. |
 | Firmware storage used | Flash space the firmware occupies vs. what's left. |
@@ -444,9 +446,11 @@ closest useful equivalent, shown in **Settings → Device → Device health**:
 ### Scheduled restart
 
 Optional, **off by default** — an experiment to opt into, not a default
-behavior. Memory fragmentation isn't realistically eliminable in code (any web
-request handling does some varying-sized temporary allocation); a scheduled
-restart just resets it to 0 instead. **Settings → Device → Scheduled restart**:
+behavior. Firmware 0.3.1 removed the firmware's own biggest contributor —
+responses are now built in a single correctly-sized allocation instead of a
+grow-copy-discard chain — but the web server's own in-flight connection buffers
+still allocate and free as clients come and go, so some fragmentation is
+inherent; a scheduled restart just resets it to 0 instead. **Settings → Device → Scheduled restart**:
 a toggle, a Day/Week/Month interval, and an hour-of-day slider (device time,
 defaults to 4am — after the nightly NTP sync). Turning it on doesn't fire an
 immediate restart; the schedule is anchored to the day it's turned on (or

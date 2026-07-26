@@ -587,10 +587,11 @@ at all, <strong>413</strong> body too large.</p>
  &quot;sunElev&quot;:17.83,&quot;sunPct&quot;:15,&quot;brightness&quot;:15,&quot;presence&quot;:false,
  &quot;lastSync&quot;:&quot;2026-07-18 19:21:51 Sat&quot;,&quot;rssi&quot;:-65,&quot;uptime&quot;:90,
  &quot;mqttConnected&quot;:false,&quot;manualMode&quot;:false,
- &quot;freeHeap&quot;:31992,&quot;heapFragPct&quot;:2,&quot;loopHz&quot;:18428}
+ &quot;freeHeap&quot;:31992,&quot;heapFragPct&quot;:2,&quot;maxFreeBlock&quot;:31480,&quot;loopHz&quot;:18428}
 </code></pre>
-<p><code>manualMode</code>/<code>freeHeap</code>/<code>heapFragPct</code>/<code>loopHz</code> are device-health/state fields
-added 2026-07-24 — see <a href="#device-health">Device health</a>.</p>
+<p><code>manualMode</code>/<code>freeHeap</code>/<code>heapFragPct</code>/<code>maxFreeBlock</code>/<code>loopHz</code> are
+device-health/state fields — see <a href="#device-health">Device health</a>.
+<code>maxFreeBlock</code> was added in firmware 0.3.1; older firmware omits it.</p>
 <p><code>/api/brightness</code> sets the light immediately without saving, and holds off the
 scheduler for a few seconds so a preview isn't instantly overwritten. Use it for
 slider drags; persist the final value with <code>/api/config</code>.</p>
@@ -794,7 +795,11 @@ closest useful equivalent, shown in <strong>Settings → Device → Device healt
 </tr>
 <tr>
 <td>Memory fragmentation</td>
-<td>How chopped-up the free RAM is, as a %. A live, noisy snapshot (bounces with whatever the clock is doing at that instant) — watch free memory over time instead if actually worried.</td>
+<td>How chopped-up the free RAM is, as a %. A live, noisy snapshot (bounces with whatever the clock is doing at that instant). It's derived from the two numbers either side of it rather than measured on its own, so prefer <em>Largest free block</em> when actually investigating.</td>
+</tr>
+<tr>
+<td>Largest free block</td>
+<td>The biggest single run of free bytes, and the number that really decides whether the next allocation succeeds. Free memory can look comfortable while being scattered into holes too small to use — if this figure falls while free memory holds steady, that's fragmentation for real. Firmware 0.3.1+.</td>
 </tr>
 <tr>
 <td>Main loop rate</td>
@@ -816,9 +821,11 @@ closest useful equivalent, shown in <strong>Settings → Device → Device healt
 </table>
 <h3 id="scheduled-restart">Scheduled restart</h3>
 <p>Optional, <strong>off by default</strong> — an experiment to opt into, not a default
-behavior. Memory fragmentation isn't realistically eliminable in code (any web
-request handling does some varying-sized temporary allocation); a scheduled
-restart just resets it to 0 instead. <strong>Settings → Device → Scheduled restart</strong>:
+behavior. Firmware 0.3.1 removed the firmware's own biggest contributor —
+responses are now built in a single correctly-sized allocation instead of a
+grow-copy-discard chain — but the web server's own in-flight connection buffers
+still allocate and free as clients come and go, so some fragmentation is
+inherent; a scheduled restart just resets it to 0 instead. <strong>Settings → Device → Scheduled restart</strong>:
 a toggle, a Day/Week/Month interval, and an hour-of-day slider (device time,
 defaults to 4am — after the nightly NTP sync). Turning it on doesn't fire an
 immediate restart; the schedule is anchored to the day it's turned on (or

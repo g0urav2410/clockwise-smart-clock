@@ -812,6 +812,11 @@ class _DeviceHealthCard extends StatelessWidget {
               '$fragPct%',
               valueColor: fragWarn ? c.amber : null,
             ),
+          // The honest version of the fragmentation number: free memory can
+          // read comfortably while being split into holes too small to use, and
+          // this is what an allocation actually has to fit into.
+          if (s?.maxFreeBlock != null)
+            _kv(c, 'Largest free block', '${(s!.maxFreeBlock! / 1024).toStringAsFixed(1)} KB'),
           if (s?.loopHz != null) _kv(c, 'Main loop rate', '${s!.loopHz} Hz'),
           if (info?.cpuFreqMHz != null) _kv(c, 'CPU speed', '${info!.cpuFreqMHz} MHz'),
           if (info?.sketchSize != null && info?.freeSketchSpace != null)

@@ -343,7 +343,11 @@ class ClockStateData {
   /// Rough device-health readout -- see MANUAL.md "The clock face on Home"
   /// for why there's no real "CPU load %" on this chip. Null on firmware
   /// predating them.
-  final int? freeHeap, heapFragPct, loopHz;
+  /// [maxFreeBlock] is the largest contiguous free run, and the number that
+  /// actually decides whether an allocation succeeds -- [heapFragPct] is
+  /// derived from it and [freeHeap] rather than measured separately. Added in
+  /// firmware 0.3.1, so null on anything older.
+  final int? freeHeap, heapFragPct, maxFreeBlock, loopHz;
 
   /// True while a debug command has put the display into manual/test mode --
   /// no auto-timeout on the clock's side, so this is how the app knows to
@@ -367,6 +371,7 @@ class ClockStateData {
     this.presenceDimActive,
     this.freeHeap,
     this.heapFragPct,
+    this.maxFreeBlock,
     this.loopHz,
     this.manualMode,
   });
@@ -388,6 +393,7 @@ class ClockStateData {
     presenceDimActive: j['presenceDimActive'] as bool?,
     freeHeap: (j['freeHeap'] as num?)?.toInt(),
     heapFragPct: (j['heapFragPct'] as num?)?.toInt(),
+    maxFreeBlock: (j['maxFreeBlock'] as num?)?.toInt(),
     loopHz: (j['loopHz'] as num?)?.toInt(),
     manualMode: j['manualMode'] as bool?,
   );

@@ -59,7 +59,8 @@
 #include "LD2402.h"
 
 
-#define FW_VERSION "0.3.0"   // 0.3.0: web server moved to ESPAsyncWebServer
+#define FW_VERSION "0.3.1"   // 0.3.1: single-allocation JSON responses + maxFreeBlock
+                             // 0.3.0: web server moved to ESPAsyncWebServer
 
 // WiFi credentials live in cfg.json now, set by the custom setup portal
 // (runSetupPortal). The ESP SDK also keeps its own copy in a separate flash
@@ -267,6 +268,26 @@ void loadConfig() {
     cfg.autoRebootAnchorDay   = doc["autoRebootAnchor"] | 0;
 }
 
+// Serialise a document into a String in exactly one allocation.
+//
+// serializeJson(doc, out) on a fresh String starts from a zero-length buffer
+// and grows it as it writes: grab a bigger block, copy everything across, drop
+// the old one. A ~700-byte response goes round that loop several times, and
+// every dropped block leaves a hole in the heap. Free heap barely moves --
+// the holes do get reused -- but the largest *contiguous* block shrinks, which
+// is what actually runs out first on a device with 40KB of RAM.
+//
+// measureJson() computes the exact final length without writing anything, so
+// reserving up front turns that chain into a single correctly-sized request.
+// Use this instead of a bare serializeJson-into-String anywhere in a path that
+// runs more than once.
+static String jsonToString(const JsonDocument &doc) {
+    String out;
+    out.reserve(measureJson(doc) + 1);
+    serializeJson(doc, out);
+    return out;
+}
+
 // The whole persisted config as JSON. Split out of saveConfig() so that
 // "did anything actually change?" can be answered by comparing two of these,
 // rather than by each caller tracking its own fields.
@@ -317,9 +338,7 @@ String configToJson() {
     doc["autoRebootDays"]   = cfg.autoRebootIntervalDays;
     doc["autoRebootHour"]   = cfg.autoRebootHour;
     doc["autoRebootAnchor"] = cfg.autoRebootAnchorDay;
-    String out;
-    serializeJson(doc, out);
-    return out;
+    return jsonToString(doc);
 }
 
 void saveConfig() {
@@ -1492,6 +1511,7 @@ bool runSetupPortal(uint32_t timeoutSec) {
             return;
         }
         String j = "[";
+        j.reserve(2 + n * 48);   // ~48 bytes per entry, so the loop below never regrows it
         for (int i = 0; i < n; i++) {
             if (i) j += ",";
             int rssi = WiFi.RSSI(i);
@@ -1530,7 +1550,7 @@ bool runSetupPortal(uint32_t timeoutSec) {
             d["state"] = "ok";
             d["geo"] = pGeoOk;
             if (pGeoOk) d["city"] = pCity;
-            serializeJson(d, out);
+            out = jsonToString(d);
         } else if (portalPhase == PORTAL_FAIL) {
             out = "{\"state\":\"fail\"}";
         } else {
@@ -1933,8 +1953,7 @@ void apiInfo(AsyncWebServerRequest *request) {
     doc["sketchSize"]      = ESP.getSketchSize();
     doc["freeSketchSpace"] = ESP.getFreeSketchSpace();
     doc["flashChipSize"]   = ESP.getFlashChipRealSize();
-    String out; serializeJson(doc, out);
-    request->send(200, "application/json", out);
+    request->send(200, "application/json", jsonToString(doc));
 }
 
 void apiState(AsyncWebServerRequest *request) {
@@ -1980,14 +1999,19 @@ void apiState(AsyncWebServerRequest *request) {
     // something's blocking) stand in for it.
     doc["freeHeap"]     = ESP.getFreeHeap();
     doc["heapFragPct"]  = ESP.getHeapFragmentation();
+    // The largest single run of free bytes. This is the number that actually
+    // decides whether the next allocation succeeds -- freeHeap can look
+    // comfortable while being scattered across holes too small to use, and
+    // heapFragPct is derived from this and freeHeap rather than measured
+    // separately. When chasing a suspected memory problem, watch this one.
+    doc["maxFreeBlock"] = ESP.getMaxFreeBlockSize();
     doc["loopHz"]        = lastLoopHz;
     // Today's UTC offset for cfg.tzPosix, DST already resolved. Reported so the
     // app can judge drift without keeping its own copy of the zone name -- a
     // fresh install, or a second phone, would otherwise have to compare against
     // ITS own timezone and call a correct clock wrong.
     doc["tzOff"]         = currentTzOffsetHours();
-    String out; serializeJson(doc, out);
-    request->send(200, "application/json", out);
+    request->send(200, "application/json", jsonToString(doc));
 }
 
 void apiConfigGet(AsyncWebServerRequest *request) {
@@ -2031,8 +2055,7 @@ void apiConfigGet(AsyncWebServerRequest *request) {
     doc["autoReboot"]      = cfg.autoRebootEnabled;
     doc["autoRebootDays"]  = cfg.autoRebootIntervalDays;
     doc["autoRebootHour"]  = cfg.autoRebootHour;
-    String out; serializeJson(doc, out);
-    request->send(200, "application/json", out);
+    request->send(200, "application/json", jsonToString(doc));
 }
 
 // The eight POST endpoints below are registered through attachJsonPost(), which
@@ -2113,8 +2136,7 @@ void apiSensorGet(AsyncWebServerRequest *request) {
             xe.add(radar.microEnergyDb(i));
         }
     }
-    String out; serializeJson(doc, out);
-    request->send(200, "application/json", out);
+    request->send(200, "application/json", jsonToString(doc));
 }
 
 // Reads the sensor's own settings (they live on ITS flash, not cfg). Kept
@@ -2160,8 +2182,7 @@ static String doSensorConfigGet(int &status) {
         status = 504;
         return "{\"error\":\"sensor not responding\"}";
     }
-    String out; serializeJson(doc, out);
-    return out;
+    return jsonToString(doc);
 }
 
 // The 16 per-gate motion + 16 micro-motion thresholds, on demand. Separate
@@ -2186,8 +2207,7 @@ static String doSensorThresholdsGet(int &status) {
     }
     radar.endConfig(300);
     if (!any) { status = 504; return "{\"error\":\"sensor not responding\"}"; }
-    String out; serializeJson(doc, out);
-    return out;
+    return jsonToString(doc);
 }
 
 // Applies whichever fields are present; only touches the ESP's own flash
@@ -2297,8 +2317,7 @@ void apiLogGet(AsyncWebServerRequest *request) {
     JsonArray a = doc["log"].to<JsonArray>();
     int start = (logCount < LOG_CAP) ? 0 : logHead;
     for (int i = 0; i < logCount; i++) a.add(logBuf[(start + i) % LOG_CAP]);
-    String out; serializeJson(doc, out);
-    request->send(200, "application/json", out);
+    request->send(200, "application/json", jsonToString(doc));
 }
 
 void apiSensorGatePost(AsyncWebServerRequest *request, JsonDocument &doc) {
@@ -2409,9 +2428,7 @@ void apiSensorCalibrateProgressGet(AsyncWebServerRequest *request) {
             if (calInterference) resp["interferenceGates"] = calInterferenceGates;
         }
     }
-    String out;
-    serializeJson(resp, out);
-    request->send(200, "application/json", out);
+    request->send(200, "application/json", jsonToString(resp));
 }
 
 void apiSensorAutoGainPost(AsyncWebServerRequest *request) {
@@ -2607,8 +2624,15 @@ void mqttCallback(char *topic, byte *payload, unsigned int len) {
 }
 
 void mqttPublishState() {
+    // One stack buffer for every numeric payload below, instead of a throwaway
+    // String each. This is the most frequently run block in the firmware, so
+    // it's the one place where "a small allocation, then freed again" adds up:
+    // a char[] never touches the heap at all.
+    char nb[16];
+
     mqtt.publish("clock/status",     "online", true);
-    mqtt.publish("clock/brightness", String(brightness).c_str());
+    snprintf(nb, sizeof(nb), "%d", brightness);
+    mqtt.publish("clock/brightness", nb);
     mqtt.publish("clock/mode",       modeName(cfg.mode), true);
     mqtt.publish("clock/logo",       cfg.logoOn ? "ON" : "OFF", true);
     mqtt.publish("clock/dim",        cfg.presenceDimEnabled ? "ON" : "OFF", true);
@@ -2618,11 +2642,15 @@ void mqttPublishState() {
     mqtt.publish("clock/presence",   presenceDetected ? "ON" : "OFF");
     mqtt.publish("clock/moving",     mqttReading.moving ? "ON" : "OFF");
     mqtt.publish("clock/still",      mqttReading.still ? "ON" : "OFF");
-    mqtt.publish("clock/distance",   presenceDetected ? String(mqttReading.distanceCm / 100.0, 2).c_str() : "0");
+    if (presenceDetected) snprintf(nb, sizeof(nb), "%.2f", mqttReading.distanceCm / 100.0);
+    mqtt.publish("clock/distance",   presenceDetected ? nb : "0");
     mqtt.publish("clock/lastsync",   lastSyncStr.c_str(), true);
-    mqtt.publish("clock/rssi",       String(WiFi.RSSI()).c_str());
-    mqtt.publish("clock/uptime",     String(millis() / 60000).c_str());
-    mqtt.publish("clock/freeheap",   String(ESP.getFreeHeap()).c_str());
+    snprintf(nb, sizeof(nb), "%ld", (long)WiFi.RSSI());
+    mqtt.publish("clock/rssi",       nb);
+    snprintf(nb, sizeof(nb), "%lu", millis() / 60000);
+    mqtt.publish("clock/uptime",     nb);
+    snprintf(nb, sizeof(nb), "%u", ESP.getFreeHeap());
+    mqtt.publish("clock/freeheap",   nb);
     // The live time/date/day the physical display is showing -- what the HA
     // clock-face card renders so it stays in sync with the real clock. Time is
     // 12-hour (no leading zero on the hour) to match the display; date is
@@ -2634,7 +2662,8 @@ void mqttPublishState() {
             char db[12]; snprintf(db, sizeof(db), "%04d-%02d-%02d", yr, mo, dd);
             mqtt.publish("clock/time", tb, true);
             mqtt.publish("clock/date", db, true);
-            mqtt.publish("clock/dow",  String((dw == 0) ? 7 : dw).c_str(), true);   // 1=Mon..7=Sun
+            snprintf(nb, sizeof(nb), "%d", (dw == 0) ? 7 : dw);
+            mqtt.publish("clock/dow",  nb, true);   // 1=Mon..7=Sun
             mqtt.publish("clock/ampm", pm ? "PM" : "AM", true);
         }
     }
@@ -2647,18 +2676,42 @@ void mqttPublishState() {
 // HA builds the whole "Clockwise" device by itself -- no manual YAML. Sent on
 // every (re)connect; retained so HA still gets them if it connects later.
 // Abbreviated keys (stat_t, cmd_t, dev_cla, ...) keep each message small.
-void publishDisc(const char *comp, const char *obj, const String &body) {
-    String chip = String(ESP.getChipId(), HEX);
-    String base = "clockwise_" + chip;
-    String topic = "homeassistant/" + String(comp) + "/" + base + "/" + obj + "/config";
-    String dev = "\"dev\":{\"ids\":[\"" + base + "\"],\"name\":\"" + String(cfg.deviceName) +
-                 "\",\"mdl\":\"Clockwise\",\"mf\":\"gourav\",\"sw\":\"" + FW_VERSION + "\"}";
-    String payload = "{" + body +
-                     ",\"uniq_id\":\"" + base + "_" + obj + "\"" +
-                     ",\"obj_id\":\"clockwise_" + String(obj) + "\"" +   // deterministic entity_id: <domain>.clockwise_<obj>, so the card can find it
-                     ",\"avty_t\":\"clock/status\",\"pl_avail\":\"online\",\"pl_not_avail\":\"offline\"," +
-                     dev + "}";
-    mqtt.publish(topic.c_str(), payload.c_str(), true);
+// Built with snprintf into static buffers rather than by String concatenation.
+// This is the largest burst of allocation in the firmware: it runs 18 times per
+// MQTT (re)connect, and the String version built five values per call out of a
+// chain of "+" operators, each of which allocates a fresh temporary and frees
+// the previous one -- a couple of hundred short-lived blocks of 100-400 bytes
+// churned through the heap in a few hundred milliseconds, at whatever moment
+// the broker happens to drop and come back. Static rather than local because
+// the payload buffer matches the 768-byte MQTT buffer set in setup() and that
+// is a lot to put on the ESP8266's ~4KB stack; it lives in BSS instead, costs
+// no heap, and this function is never re-entered.
+void publishDisc(const char *comp, const char *obj, const char *body) {
+    static char topic[96];
+    static char payload[768];
+
+    // The chip ID never changes, so this is built once.
+    static char base[24] = "";
+    if (!base[0]) snprintf(base, sizeof(base), "clockwise_%x", ESP.getChipId());
+
+    // The device block is rebuilt every call, not cached: cfg.deviceName can be
+    // changed at runtime, and rediscovery on the next MQTT reconnect is how that
+    // rename reaches Home Assistant. snprintf into a static costs nothing.
+    static char dev[160];
+    snprintf(dev, sizeof(dev),
+             "\"dev\":{\"ids\":[\"%s\"],\"name\":\"%s\",\"mdl\":\"Clockwise\""
+             ",\"mf\":\"gourav\",\"sw\":\"" FW_VERSION "\"}",
+             base, cfg.deviceName);
+
+    snprintf(topic, sizeof(topic), "homeassistant/%s/%s/%s/config", comp, base, obj);
+    // obj_id gives a deterministic entity_id (<domain>.clockwise_<obj>) so the
+    // Lovelace card can find it.
+    snprintf(payload, sizeof(payload),
+             "{%s,\"uniq_id\":\"%s_%s\",\"obj_id\":\"clockwise_%s\""
+             ",\"avty_t\":\"clock/status\",\"pl_avail\":\"online\""
+             ",\"pl_not_avail\":\"offline\",%s}",
+             body, base, obj, obj, dev);
+    mqtt.publish(topic, payload, true);
 }
 
 void publishDiscovery() {
@@ -3009,8 +3062,7 @@ void apiDebugCmdPost(AsyncWebServerRequest *request, JsonDocument &doc) {
     logAdd("cmd '" + String((const char *)doc["cmd"]) + "': " + result);
     JsonDocument resp;
     resp["output"] = result;
-    String out; serializeJson(resp, out);
-    request->send(200, "application/json", out);
+    request->send(200, "application/json", jsonToString(resp));
 }
 
 // The USB serial debug console -- only runs when cfg.serialDebug is true (the
