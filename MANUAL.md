@@ -624,6 +624,29 @@ server takes whichever file part it's given.
 
 ---
 
+## Backup and restore
+
+**Settings → Device → Backup & restore.** *Back up* writes every setting to a
+`.json` file you choose a location for; *Restore* reads one back.
+
+It covers the clock's own settings **and the sensor's**: range, disappearance
+delay, and all 32 per-gate thresholds. The sensor half matters most — those live
+in the sensor's own flash, they take the longest to tune by hand, and a single
+auto-calibration run with someone moving in the room can undo them in under a
+minute.
+
+Restoring the sensor thresholds writes all 32 in one session and takes about six
+seconds, which is normal.
+
+**Not included:** the WiFi password and the API PIN. The clock never returns
+those from its API, so a backup file is safe to keep or send to yourself.
+
+If the sensor is busy (mid-calibration) or unplugged when you back up, the clock
+settings are still saved and the file simply says the sensor part is missing —
+rather than failing outright.
+
+---
+
 ### Leading zero on minutes
 
 **Settings → Appearance → Leading zero on minutes.** Off (the default), five past

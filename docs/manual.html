@@ -1019,6 +1019,22 @@ the sensor first. The app always sends it.</p>
 <p>Note the file field is <strong><code>image</code></strong>; the app sends <code>firmware</code>. Either works — the
 server takes whichever file part it's given.</p>
 <hr>
+<h2 id="backup-and-restore">Backup and restore</h2>
+<p><strong>Settings → Device → Backup &amp; restore.</strong> <em>Back up</em> writes every setting to a
+<code>.json</code> file you choose a location for; <em>Restore</em> reads one back.</p>
+<p>It covers the clock's own settings <strong>and the sensor's</strong>: range, disappearance
+delay, and all 32 per-gate thresholds. The sensor half matters most — those live
+in the sensor's own flash, they take the longest to tune by hand, and a single
+auto-calibration run with someone moving in the room can undo them in under a
+minute.</p>
+<p>Restoring the sensor thresholds writes all 32 in one session and takes about six
+seconds, which is normal.</p>
+<p><strong>Not included:</strong> the WiFi password and the API PIN. The clock never returns
+those from its API, so a backup file is safe to keep or send to yourself.</p>
+<p>If the sensor is busy (mid-calibration) or unplugged when you back up, the clock
+settings are still saved and the file simply says the sensor part is missing —
+rather than failing outright.</p>
+<hr>
 <h3 id="leading-zero-on-minutes">Leading zero on minutes</h3>
 <p><strong>Settings → Appearance → Leading zero on minutes.</strong> Off (the default), five past
 nine reads <code>9:5</code> — the single minute digit sits next to the colon and the outer

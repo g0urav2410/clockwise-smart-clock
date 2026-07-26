@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
+import 'package:file_picker/file_picker.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:crypto/crypto.dart';
@@ -418,10 +420,21 @@ class _BackupCardState extends State<_BackupCard> {
       // hand-edit before restoring.
       final text = const JsonEncoder.withIndent('  ').convert(backup);
       final stamp = DateTime.now().toIso8601String().substring(0, 10);
-      final loc = await getSaveLocation(suggestedName: '$name-$stamp.json');
-      if (loc == null) { setState(() => _busy = false); return; }
+      // file_picker rather than file_selector's getSaveLocation, which is
+      // desktop-only -- on Android it throws UnimplementedError, which is
+      // exactly what the first version of this did. saveFile() writes the
+      // bytes itself on Android/iOS (via the system's save dialog); on desktop
+      // it only returns the chosen path, so we write there ourselves.
       final data = Uint8List.fromList(utf8.encode(text));
-      await XFile.fromData(data, mimeType: 'application/json').saveTo(loc.path);
+      final path = await FilePicker.saveFile(
+        dialogTitle: 'Save clock backup',
+        fileName: '$name-$stamp.json',
+        bytes: data,
+      );
+      if (path == null) { setState(() => _busy = false); return; }   // cancelled
+      if (!Platform.isAndroid && !Platform.isIOS) {
+        await File(path).writeAsBytes(data);
+      }
       if (mounted) {
         setState(() {
           _busy = false;
@@ -850,6 +863,23 @@ class _AutoRebootCardState extends State<_AutoRebootCard> {
   late int _days;
   late int _hour;
 
+  // Each preset tap used to write straight to the clock's flash. Tapping
+  // through the three presets a few times ran up 13 flash writes in 12
+  // seconds -- harmless once, but it's a finite-write-cycle part and there's
+  // no reason to spend them on values the user is still choosing between.
+  //
+  // So the tap updates the UI immediately and only *schedules* the write; a
+  // further tap cancels the pending one. Whatever you settle on is written
+  // once, shortly after you stop. Same trick the hour slider gets for free
+  // from onChangeEnd, which chips have no equivalent of.
+  Timer? _daysWrite;
+
+  @override
+  void dispose() {
+    _daysWrite?.cancel();   // don't let a write fire after leaving the screen
+    super.dispose();
+  }
+
   // Nearest of the three presets to whatever's currently set, so a custom
   // value from elsewhere (e.g. a future API caller) still lands on a sane
   // chip instead of none being selected.
@@ -912,7 +942,9 @@ class _AutoRebootCardState extends State<_AutoRebootCard> {
                       selected: _days == e.key,
                       onSelected: (_) {
                         setState(() => _days = e.key);
-                        ctl.patchConfig({'autoRebootDays': e.key});
+                        _daysWrite?.cancel();
+                        _daysWrite = Timer(const Duration(milliseconds: 700),
+                            () => ctl.patchConfig({'autoRebootDays': e.key}));
                       },
                     ),
                   ),

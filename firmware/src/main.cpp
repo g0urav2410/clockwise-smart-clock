@@ -267,7 +267,10 @@ void loadConfig() {
     cfg.autoRebootAnchorDay   = doc["autoRebootAnchor"] | 0;
 }
 
-void saveConfig() {
+// The whole persisted config as JSON. Split out of saveConfig() so that
+// "did anything actually change?" can be answered by comparing two of these,
+// rather than by each caller tracking its own fields.
+String configToJson() {
     JsonDocument doc;
     doc["mqttHost"]   = cfg.mqttHost;
     doc["mqttPort"]   = cfg.mqttPort;
@@ -314,9 +317,29 @@ void saveConfig() {
     doc["autoRebootDays"]   = cfg.autoRebootIntervalDays;
     doc["autoRebootHour"]   = cfg.autoRebootHour;
     doc["autoRebootAnchor"] = cfg.autoRebootAnchorDay;
+    String out;
+    serializeJson(doc, out);
+    return out;
+}
+
+void saveConfig() {
+    // Don't rewrite flash with bytes identical to what's already there. Flash
+    // has a finite number of write cycles, and plenty of callers save
+    // unconditionally after touching a setting that may not have changed --
+    // re-selecting the value already set, or a client POSTing its whole config
+    // back. Serialising to a String first to compare costs a few hundred bytes
+    // of heap briefly, which is cheap next to a needless erase/write cycle.
+    String out = configToJson();
+    File rd = LittleFS.open(CFG_PATH, "r");
+    if (rd) {
+        bool same = (rd.size() == out.length()) && (rd.readString() == out);
+        rd.close();
+        if (same) return;   // nothing to do -- deliberately silent, this is the common case
+    }
+
     File f = LittleFS.open(CFG_PATH, "w");
     if (!f) { Serial.println("Config save failed (open)"); return; }
-    serializeJson(doc, f);
+    f.print(out);
     f.close();
     Serial.println("Config saved to LittleFS");
 }
@@ -1636,19 +1659,8 @@ void ntpSync() {
 
 // ── shared config-apply (used by both MQTT clock/config and the local API) ──
 void applyConfigJson(const JsonDocument &doc) {
-    // Logs which settings changed, not their values (mqttPass/wifiPass are in
-    // here too, and even the non-secret fields aren't worth spelling out --
-    // this is "what happened", the settings screens already show "what it's
-    // set to now"). MQTT's own config-apply path (mqttCallback) shares this
-    // function, so this covers changes from HA too, not just the app.
-    if (doc.size() > 0) {
-        String keys;
-        for (JsonPairConst kv : doc.as<JsonObjectConst>()) {
-            if (keys.length()) keys += ", ";
-            keys += kv.key().c_str();
-        }
-        logAdd("Config changed: " + keys);
-    }
+    // Snapshot for the change check at the end -- see there.
+    String cfgBefore = configToJson();
     if (doc["full"].is<int>())       cfg.fullPct     = doc["full"];
     if (doc["dim"].is<int>())        cfg.dimPct      = doc["dim"];
     if (doc["night"].is<int>())      cfg.nightPct    = doc["night"];
@@ -1763,6 +1775,24 @@ void applyConfigJson(const JsonDocument &doc) {
             cfg.autoRebootAnchorDay = daysFromCivil(yr, mo, dd);
         }
     }
+    // Log which settings were sent, but only when the config genuinely moved.
+    // Re-selecting the value already set posts a perfectly valid request that
+    // changes nothing, and logging those buried the real history in a 40-entry
+    // buffer -- tapping through the auto-reboot presets wrote 13 lines in 12
+    // seconds. Values aren't logged: mqttPass/wifiPass come through here, and
+    // the settings screens already show what everything is set to.
+    //
+    // MQTT's own config-apply path (mqttCallback) shares this function, so this
+    // covers changes from Home Assistant too, not just the app.
+    if (doc.size() > 0 && configToJson() != cfgBefore) {
+        String keys;
+        for (JsonPairConst kv : doc.as<JsonObjectConst>()) {
+            if (keys.length()) keys += ", ";
+            keys += kv.key().c_str();
+        }
+        logAdd("Config changed: " + keys);
+    }
+
     saveConfig();
     if (tzChanged && WiFi.status() == WL_CONNECTED) ntpSync();
 
