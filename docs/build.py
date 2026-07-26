@@ -16,8 +16,11 @@ PAGES = [
      "Set up and use the clock day to day, plus troubleshooting."),
     ("homeassistant/README.md",        "home-assistant.html",    "Home Assistant",
      "Add the clock to Home Assistant and install the clock-face card."),
-    ("hardware/REVERSE_ENGINEERING.md","reverse-engineering.html","Reverse engineering",
-     "How the original display was decoded and driven."),
+    ("hardware/HOW_WE_DECODED_THE_CLOCK.md", "how-we-decoded-the-clock.html",
+     "How we decoded the clock",
+     "No schematic, no datasheet, an unknown chip -- and how the display was worked out anyway."),
+    ("hardware/REVERSE_ENGINEERING.md","reverse-engineering.html","Reverse engineering log",
+     "The raw investigation notes, dead ends included."),
     ("hardware/SEGMENT_MAP.md",        "segment-map.html",       "Segment map",
      "The 7-segment wiring / bit map used by the firmware."),
 ]

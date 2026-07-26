@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How we decoded the clock — Clockwise</title>
+<meta name="description" content="No schematic, no datasheet, an unknown chip -- and how the display was worked out anyway.">
+<link rel="stylesheet" href="assets/site.css">
+</head>
+<body>
+
+<div class="nav"><div class="row">
+  <a class="brand" href="index.html"><span class="dot"></span> Clockwise</a>
+  <nav>
+    <a href="index.html">Home</a>
+    <a href="index.html#flash">Flash</a>
+    <a href="docs.html">Docs</a>
+    <a class="gh" href="https://github.com/g0urav2410/clockwise-smart-clock">GitHub</a>
+  </nav>
+</div></div>
+
+<article class="doc">
+<a class="back" href="docs.html">← All docs</a>
+<h1 id="how-we-decoded-the-clock">How we decoded the clock</h1>
+<p>A commercial wall clock arrived with no schematic, no datasheet for its main
+chip, and no documentation of any kind. It now runs firmware we wrote. This is
+how the gap was crossed.</p>
+<p>The <a href="REVERSE_ENGINEERING.md">raw investigation log</a> has every measurement and
+dead end as it happened. This is the readable version — what we did, what
+surprised us, and what we'd tell anyone attempting the same thing.</p>
+<hr>
+<h2 id="the-situation">The situation</h2>
+<p>An <strong>Ajanta Quartz OLC-501 SMD</strong>: seven-segment LEDs for time, date, month,
+year, and days of the week. Inside, a 24-pin microcontroller with markings that
+match no public datasheet, seven unknown 24-pin chips, four MOSFETs, and a
+real-time clock.</p>
+<p>The goal was total replacement: rip out the original brain, put an ESP8266 in
+its place, and drive every LED ourselves.</p>
+<p>Which meant first understanding a board nobody had documented.</p>
+<hr>
+<h2 id="rule-one-capture-everything-before-you-break-anything">Rule one: capture everything before you break anything</h2>
+<p>The single most useful decision was writing a <strong>pre-desolder checklist</strong>.</p>
+<p>The original MCU was the only thing that knew how to drive this display
+correctly. The moment it came off the board we'd lose the live signals, the
+working behaviour to compare against, and any chance of tracing which of its
+pins did what.</p>
+<p>So nothing was removed until we had:</p>
+<ul>
+<li>every control line traced from the chip to its destination</li>
+<li>voltages on every rail, measured at <strong>two</strong> brightness levels</li>
+<li>a photograph and pin-by-pin map of the MCU itself</li>
+<li>logic levels confirmed (did we need a level shifter? no, as it turned out)</li>
+</ul>
+<p><strong>It's tempting to start by desoldering.</strong> Everything after that point is easier
+with the original still running beside you.</p>
+<hr>
+<h2 id="identifying-the-display-drivers">Identifying the display drivers</h2>
+<p>The seven mystery chips turned out to be <strong>TC5020EJ</strong> constant-current LED
+drivers — 16 outputs each, <strong>112 outputs in total</strong>, daisy-chained as shift
+registers.</p>
+<p>Finding the real datasheet mattered enormously. It gave us the pinout, and more
+importantly the <strong>latch behaviour</strong>: <code>LE</code> high makes the shift register
+transparent to the outputs, <code>LE</code> low holds them. So the sequence is: shift 112
+bits in with <code>LE</code> low, then pulse it to display them.</p>
+<p>It also told us clock data shifts on the <strong>rising</strong> edge — the kind of detail
+that turns "nothing works and I don't know why" into a working display.</p>
+<h3 id="finding-the-first-chip-in-the-chain">Finding the first chip in the chain</h3>
+<p>With seven identical chips wired in a row, which one does the data enter?</p>
+<p>The answer is structural: <strong>chip #1 is the one whose data-in comes from the
+original MCU rather than from another chip's data-out.</strong> Every other chip is fed
+by its neighbour. One continuity check per chip and the chain's direction falls
+out.</p>
+<p>From there, three traces to cut:</p>
+<table>
+<thead>
+<tr>
+<th>Chip #1 pin</th>
+<th>Signal</th>
+<th>Went to MCU pin</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>2</td>
+<td>Data</td>
+<td>8</td>
+</tr>
+<tr>
+<td>3</td>
+<td>Clock</td>
+<td>17</td>
+</tr>
+<tr>
+<td>4</td>
+<td>Latch</td>
+<td>3</td>
+</tr>
+</tbody>
+</table>
+<p>Clock and latch are shared across all seven chips. Cut those three, wire the ESP
+in their place, and the display belongs to you.</p>
+<hr>
+<h2 id="mapping-112-outputs-to-actual-leds">Mapping 112 outputs to actual LEDs</h2>
+<p>Knowing you can light output 47 doesn't tell you <em>which</em> segment output 47 is.
+There's no map, and guessing the arrangement is hopeless — the layout follows
+the PCB's convenience, not human logic.</p>
+<p>So we didn't guess. We wrote a <strong>walking-bit test</strong>: light exactly one output,
+look at the clock, write down what lit, advance.</p>
+<p>112 times.</p>
+<p>The result is <a href="SEGMENT_MAP.md">SEGMENT_MAP.md</a>, and it's the reason the firmware
+can render anything at all. Tedious, and completely reliable — which beats
+clever and wrong.</p>
+<p><strong>The same principle applied to bit order.</strong> We deliberately refused to assume
+whether data was most- or least-significant-bit first, or which chip came first
+in the stream. The walking-bit test answers both as a side effect.</p>
+<hr>
+<h2 id="the-power-tree-and-knowing-when-to-stop">The power tree, and knowing when to stop</h2>
+<p>Both supply rails <strong>sag under load</strong> — the input drops about a volt between a
+dim display and a bright one. That matters, because an ESP8266 briefly pulls
+~300mA when its WiFi transmits, and hanging that off a soft rail causes resets.</p>
+<p>Two findings shaped the whole build:</p>
+<p><strong>The regulator's output follows its sagging input.</strong> The logic rail measured
+~3.97V dim and ~3.3V bright. Nothing was broken — the input was simply soft.</p>
+<p><strong>The ESP gets its own supply.</strong> It taps the raw input and uses its own onboard
+regulator, isolated from the display's rail. (Much later this proved doubly
+right: an external buck converter <em>did</em> brown out at full brightness, because
+the sagging 5V fell below its minimum input. The onboard regulator tolerates
+what the buck couldn't.)</p>
+<p>Then, deliberately, we <strong>stopped</strong>:</p>
+<blockquote>
+<p><em>"POWER INVESTIGATION — CLOSED (enough known). Exact rail topology not fully
+resolved from in-circuit readings — and doesn't need to be."</em></p>
+</blockquote>
+<p>The exact regulator topology was never fully pinned down. It didn't need to be.
+We knew the input range, that ground was common, that the chain runs at 3.3–4V,
+and that the ESP's logic levels were valid. That was sufficient to build on.</p>
+<p><strong>Knowing which unknowns are safe to leave unknown is a skill.</strong> Investigation
+can absorb unlimited time.</p>
+<p>One hard-won measurement lesson: <strong>stop probing resistance in-circuit.</strong>
+Parallel paths through the rest of the board give readings that look meaningful
+and aren't. Compare voltages instead.</p>
+<hr>
+<h2 id="the-i2c-problem-and-a-neat-escape">The I2C problem, and a neat escape</h2>
+<p>The real-time clock sits on that ~4V rail. Its I2C pull-up resistors would
+therefore put <strong>4V on the bus</strong> — above the ESP8266's 3.6V maximum. Damage
+territory.</p>
+<p>The obvious fix is moving the RTC to a 3.3V supply. The better one exploits how
+I2C actually works.</p>
+<p><strong>I2C is open-drain.</strong> No device ever drives the line high; they only pull it
+<em>low</em>, and a pull-up resistor provides the high level. So whatever voltage the
+pull-ups are connected to <em>is</em> the bus's high level.</p>
+<p>Source the pull-ups from the <strong>ESP's own 3.3V pin</strong> and the bus tops out at
+3.3V — safe. The RTC still reads it fine, because its threshold for "high" is
+about 2.8V. The RTC keeps its original supply, nothing is moved, and two
+resistors solve it.</p>
+<hr>
+<h2 id="four-mosfets-and-a-surprise">Four MOSFETs, and a surprise</h2>
+<p>Four MOSFETs gate different parts of the display. Working out what each one did
+produced the build's most important rule:</p>
+<p><strong>A MOSFET that feeds the driver chips' own supply must be hardwired on, never
+switched.</strong> Brightness is controlled by the drivers' output-enable pin instead.
+Only separately-powered things get switched directly.</p>
+<p>Then the colon surprised us.</p>
+<p>We assumed it was on the chain like everything else. It isn't. Its <strong>anode</strong> is
+on a permanently-powered rail, and its <strong>cathode is switched straight by an MCU
+pin</strong> — ground-side blink control, entirely outside the shift-register chain.</p>
+<p>Which means after removing the MCU, the colon needs its own ESP pin. Miss that
+and everything works except the blinking colon, with no obvious reason why.</p>
+<p>A fourth MOSFET — labelled "CR" on the board — still has no known purpose.
+Toggling it changed nothing visible. Some things stay unexplained.</p>
+<hr>
+<h2 id="two-bugs-that-pretended-to-be-software">Two bugs that pretended to be software</h2>
+<p>Both of these cost real time by looking like firmware faults:</p>
+<p><strong>Ghosting.</strong> The date, day and month digits showed faint light on segments that
+should have been dark, but only at low brightness. Not a rendering bug. Those
+three drivers share a rail gated by one MOSFET, and it couldn't supply the
+combined current transient when several chips switched together at the
+brightness-PWM rate. The driver's own datasheet notes its current-spike
+mitigation works per-chip, not across chips. Fixed by bypassing that MOSFET and
+adding local decoupling — a hardware fix for what looked like a software
+problem.</p>
+<p><strong>Random reboots at full brightness.</strong> Logged as "Power On" resets, so it looked
+like a crash. It was the LED load sagging the 5V rail to ~4.2V, below the
+external buck converter's minimum input, collapsing its output. Powering the ESP
+from its own onboard regulator fixed it permanently.</p>
+<p><strong>When a symptom appears only at a particular brightness, suspect the power.</strong>
+Firmware doesn't know how bright the display is.</p>
+<hr>
+<h2 id="what-wed-tell-someone-doing-this">What we'd tell someone doing this</h2>
+<ol>
+<li><strong>Capture before you destroy.</strong> The original chip is your best reference right
+   up until you remove it.</li>
+<li><strong>Find the real datasheet.</strong> Hours of guessing versus a table that tells you
+   the latch behaviour and clock edge.</li>
+<li><strong>Discover, don't assume.</strong> Bit order, chip order, segment layout — a walking
+   bit answers all three and can't be wrong.</li>
+<li><strong>Decide what you don't need to know.</strong> Then write down that you decided it.</li>
+<li><strong>Voltages, not in-circuit resistance.</strong> Parallel paths lie.</li>
+<li><strong>Brightness-dependent bugs are power bugs.</strong></li>
+<li><strong>Write it down while it's fresh.</strong> The raw log in this folder was written
+   during the work, and it's the only reason this account can be accurate.</li>
+</ol>
+<hr>
+<h2 id="where-the-details-live">Where the details live</h2>
+<ul>
+<li><strong><a href="REVERSE_ENGINEERING.md">REVERSE_ENGINEERING.md</a></strong> — the raw log, kept as-is
+  including the dead ends. Its pin numbers predate the final firmware; the
+  <a href="../README.md">main README</a> has the shipped pinout.</li>
+<li><strong><a href="SEGMENT_MAP.md">SEGMENT_MAP.md</a></strong> — all 112 outputs mapped to physical LEDs.</li>
+<li><strong><a href="GHOSTING_TEST_GUIDE.pdf">GHOSTING_TEST_GUIDE.pdf</a></strong> — the full ghosting
+  investigation.</li>
+<li><strong><a href="../firmware/">firmware/</a></strong> — what all of it turned into.</li>
+</ul>
+</article>
+
+<footer class="site">Open source (GPL v3) · built on the ESP8266 ·
+<a href="https://github.com/g0urav2410/clockwise-smart-clock">source on GitHub</a></footer>
+
+</body>
+</html>

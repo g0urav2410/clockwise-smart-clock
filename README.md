@@ -50,7 +50,13 @@ the hardware UART. Everything — scheduling, sun math, the web API, MQTT — ru
 the ESP8266 itself, so the clock keeps working even if your network or Home
 Assistant is down.
 
-See [`hardware/`](hardware/) for the reverse-engineering notes and segment map.
+**[How we decoded the clock](hardware/HOW_WE_DECODED_THE_CLOCK.md)** — no
+schematic, no datasheet for the original chip, and no documentation. How the
+display was worked out anyway: identifying the driver chips, mapping all 112 LED
+outputs one at a time, the I2C trick that avoided a level shifter, and the two
+bugs that looked like software but turned out to be power.
+
+See [`hardware/`](hardware/) for the raw investigation log and segment map.
 
 ---
 
@@ -61,7 +67,7 @@ See [`hardware/`](hardware/) for the reverse-engineering notes and segment map.
 | [`firmware/`](firmware/) | The ESP8266 firmware (PlatformIO). This is what runs on the clock. |
 | [`app/`](app/) | The Flutter companion app. |
 | [`homeassistant/`](homeassistant/) | The custom Lovelace card + a Home Assistant setup guide. |
-| [`hardware/`](hardware/) | Display reverse-engineering notes and the segment map. |
+| [`hardware/`](hardware/) | [How we decoded the clock](hardware/HOW_WE_DECODED_THE_CLOCK.md), the raw reverse-engineering log, and the segment map. |
 | [`MANUAL.md`](MANUAL.md) | End-user manual (setup, everyday use, troubleshooting). |
 
 The mmWave driver is its own reusable library:
