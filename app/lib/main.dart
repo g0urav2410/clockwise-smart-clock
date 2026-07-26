@@ -6,6 +6,7 @@ import 'theme/app_theme.dart';
 import 'screens/home_screen.dart';
 import 'screens/automations_screen.dart';
 import 'screens/settings_screen.dart';
+import 'widgets/clockwise_mark.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -108,7 +109,7 @@ class _ShellState extends State<_Shell> with WidgetsBindingObserver {
               border: Border.all(color: c.cardBorder, width: 0.5),
               borderRadius: BorderRadius.circular(8),
             ),
-            child: Icon(Icons.watch_outlined, size: 16, color: c.accent),
+            child: Center(child: ClockwiseMark(size: 16, color: c.accent)),
           ),
           const SizedBox(width: 10),
           Text(

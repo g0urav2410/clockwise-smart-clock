@@ -101,7 +101,27 @@ def adaptive_background(size):
     return img.resize((size, size), Image.LANCZOS)
 
 
+def splash_mark(size):
+    """The bare mark on transparency, for the launch screen.
+
+    No rounded-square plate here -- the launch theme paints the navy behind it,
+    so the mark sits on the window background rather than on a tile floating on
+    another background.
+    """
+    img = Image.new("RGBA", (size * SS, size * SS), (0, 0, 0, 0))
+    draw_mark(ImageDraw.Draw(img), size * SS)
+    return img.resize((size, size), Image.LANCZOS)
+
+
 def main():
+    # Launch-screen mark, sized in dp (128dp) across the density buckets.
+    for dens, mult in (("mdpi", 1), ("hdpi", 1.5), ("xhdpi", 2),
+                       ("xxhdpi", 3), ("xxxhdpi", 4)):
+        out = RES / f"drawable-{dens}"
+        out.mkdir(parents=True, exist_ok=True)
+        splash_mark(round(128 * mult)).save(out / "splash_mark.png")
+    print("splash_mark.png written for 5 densities")
+
     for dens, size in DENSITIES.items():
         out = RES / f"mipmap-{dens}"
         out.mkdir(parents=True, exist_ok=True)

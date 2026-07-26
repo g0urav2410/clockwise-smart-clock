@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The app's dark surface colour, shared with the launcher icon. -->
+    <color name="clockwise_navy">#0E1230</color>
+</resources>

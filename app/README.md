@@ -120,6 +120,7 @@ lib/
     add_device_screen.dart       — scan for clocks on WiFi, or add by address
   widgets/
     clock_card.dart              — shared GlassCard, StatChip, OnlinePill, GradientBar
+    clockwise_mark.dart          — the app's mark, drawn (see Launcher icon below)
 ```
 
 ## Local API used
@@ -147,8 +148,9 @@ cd app && python tools/gen_icon.py
 ```
 
 It writes the legacy `ic_launcher.png` at all five densities, the Android 8+
-adaptive layers (`ic_launcher_foreground/background.png`), and
-`store_icon_512.png` for a Play Store listing. Colours and geometry are
+adaptive layers (`ic_launcher_foreground/background.png`), the launch-screen
+mark (`drawable-*/splash_mark.png`), and `store_icon_512.png` for a Play Store
+listing. Colours and geometry are
 constants at the top of the script; change them and re-run, and nothing else
 needs touching.
 
@@ -157,6 +159,18 @@ and downsampled, which is what keeps the rounded corners clean at 48px, and the
 adaptive foreground is drawn at 62% scale because a launcher may crop ~25% off
 each edge to fit its own mask shape. Checked against both the squircle and the
 circular crop.
+
+The same mark appears in two more places, so launching the app reads as one
+continuous thing rather than three unrelated screens:
+
+- **Launch screen** — `drawable*/launch_background.xml` paints the navy and
+  centres `splash_mark.png`, replacing Flutter's default white flash.
+- **App bar** — `lib/widgets/clockwise_mark.dart` draws it with a
+  `CustomPainter` rather than loading an image, so it stays crisp at any size
+  and takes its colour from the theme. That matters: the bar sits on a light
+  surface in light mode and a dark one in dark mode, and a baked-in cyan would
+  only work on one of them. It replaced a generic watch glyph in the same
+  badge, so nothing was added to the bar.
 
 ## Dependencies
 
