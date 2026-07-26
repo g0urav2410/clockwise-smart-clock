@@ -44,9 +44,8 @@ Two tabs and a settings gear — deliberately minimal.
   - **Appearance** — theme: System / Light / AMOLED dark
   - **Device** — name, address, IP, firmware, chip ID, last sync; rename,
     sync, reboot, and in-app OTA
-  - **Advanced** — address + App PIN
-  - **MQTT / Home Assistant** — optional broker settings, written to the clock,
-    which connects on its own (with a "clear saved login" option for no-auth brokers)
+  - **Advanced** — address + App PIN, and the optional MQTT / Home Assistant
+    broker settings (written to the clock, which connects on its own)
   - **My clocks** — device switcher, add/remove
 
 Connection state is always explicit on Home (searching / PIN required /
@@ -77,13 +76,7 @@ PIN) for OTA. With no PIN the API is open to anyone on the same WiFi.
 ## OTA firmware update (in-app, no browser)
 
 **Settings → Device → Choose firmware file (.bin)**, confirm, and the app
-uploads it to `http://<clock>/update` with a progress bar. The clock reboots
-into the new build.
-
-The upload includes the firmware's **MD5** as a form field ahead of the file.
-The clock hashes what actually reached its flash and refuses to install a
-mismatch, replying `Update Failed (error 7)` and staying on the build it's
-already running — so a corrupted transfer can't leave the clock unbootable.
+uploads it to `http://<clock>/update`. The clock reboots into the new build.
 
 ## Toolchain notes
 
@@ -104,7 +97,7 @@ already running — so a corrupted transfer can't leave the clock unbootable.
 ## Testing without hardware
 
 `/api/*` can be mocked with a small HTTP server returning the same JSON as
-`firmware/src/main.cpp`. Run it on a PC on the same WiFi and add that PC's
+`firmware_pio/src/main.cpp`. Run it on a PC on the same WiFi and add that PC's
 IP as a device — discovery, polling, config writes and commands then exercise
 the real code paths. This is how the current build was verified.
 
@@ -139,11 +132,31 @@ lib/
 | `/api/config` | POST | partial config update |
 | `/api/name`   | POST | rename the device |
 | `/api/cmd`    | POST | `sync` / `reboot` |
-| `/update`     | POST | OTA firmware upload (multipart, `md5` field + file) |
+| `/update`     | POST | OTA firmware upload (multipart) |
 
-Errors: **401** wrong/missing PIN, **400** malformed body, **409** the sensor is
-mid-exchange (transient — the app retries), **504** the sensor isn't answering,
-**413** body too large.
+## Launcher icon
+
+A seven-segment **C** in the app's cyan (`#00E5FF`) with the display's colon in
+its purple (`#7C4DFF`), on the dark navy the app uses for surfaces — the mark is
+the clock's own display language rather than a generic clock face.
+
+Generated, not hand-drawn. Everything comes from one script:
+
+```bash
+cd app && python tools/gen_icon.py
+```
+
+It writes the legacy `ic_launcher.png` at all five densities, the Android 8+
+adaptive layers (`ic_launcher_foreground/background.png`), and
+`store_icon_512.png` for a Play Store listing. Colours and geometry are
+constants at the top of the script; change them and re-run, and nothing else
+needs touching.
+
+Two details worth keeping if it's ever rewritten: the shapes are drawn at 8×
+and downsampled, which is what keeps the rounded corners clean at 48px, and the
+adaptive foreground is drawn at 62% scale because a launcher may crop ~25% off
+each edge to fit its own mask shape. Checked against both the squircle and the
+circular crop.
 
 ## Dependencies
 
