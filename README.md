@@ -129,7 +129,7 @@ than installing it, so a bad transfer leaves the clock on its working build.
 
 An Android app built with [Flutter](https://flutter.dev/).
 
-> **[⬇ Download the latest APK](https://github.com/g0urav2410/clockwise-smart-clock/releases/tag/app-v1.0.0)**
+> **[⬇ Download the latest APK](https://github.com/g0urav2410/clockwise-smart-clock/releases)**
 > — or build it yourself:
 
 ```bash
