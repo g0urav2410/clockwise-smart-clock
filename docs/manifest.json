@@ -1,12 +1,15 @@
 {
   "name": "Clockwise",
-  "version": "1.0",
+  "version": "0.3.0",
   "new_install_prompt_erase": true,
   "builds": [
     {
       "chipFamily": "ESP8266",
       "parts": [
-        { "path": "firmware.bin", "offset": 0 }
+        {
+          "path": "firmware.bin",
+          "offset": 0
+        }
       ]
     }
   ]

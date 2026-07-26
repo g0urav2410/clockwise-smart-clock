@@ -25,7 +25,7 @@
 <p>A commercial wall clock arrived with no schematic, no datasheet for its main
 chip, and no documentation of any kind. It now runs firmware we wrote. This is
 how the gap was crossed.</p>
-<p>The <a href="REVERSE_ENGINEERING.md">raw investigation log</a> has every measurement and
+<p>The <a href="reverse-engineering.html">raw investigation log</a> has every measurement and
 dead end as it happened. This is the readable version — what we did, what
 surprised us, and what we'd tell anyone attempting the same thing.</p>
 <hr>
@@ -107,7 +107,7 @@ the PCB's convenience, not human logic.</p>
 <p>So we didn't guess. We wrote a <strong>walking-bit test</strong>: light exactly one output,
 look at the clock, write down what lit, advance.</p>
 <p>112 times.</p>
-<p>The result is <a href="SEGMENT_MAP.md">SEGMENT_MAP.md</a>, and it's the reason the firmware
+<p>The result is <a href="segment-map.html">SEGMENT_MAP.md</a>, and it's the reason the firmware
 can render anything at all. Tedious, and completely reliable — which beats
 clever and wrong.</p>
 <p><strong>The same principle applied to bit order.</strong> We deliberately refused to assume
@@ -203,13 +203,13 @@ Firmware doesn't know how bright the display is.</p>
 <hr>
 <h2 id="where-the-details-live">Where the details live</h2>
 <ul>
-<li><strong><a href="REVERSE_ENGINEERING.md">REVERSE_ENGINEERING.md</a></strong> — the raw log, kept as-is
+<li><strong><a href="reverse-engineering.html">REVERSE_ENGINEERING.md</a></strong> — the raw log, kept as-is
   including the dead ends. Its pin numbers predate the final firmware; the
-  <a href="../README.md">main README</a> has the shipped pinout.</li>
-<li><strong><a href="SEGMENT_MAP.md">SEGMENT_MAP.md</a></strong> — all 112 outputs mapped to physical LEDs.</li>
-<li><strong><a href="GHOSTING_TEST_GUIDE.pdf">GHOSTING_TEST_GUIDE.pdf</a></strong> — the full ghosting
+  <a href="https://github.com/g0urav2410/clockwise-smart-clock/blob/master/README.md">main README</a> has the shipped pinout.</li>
+<li><strong><a href="segment-map.html">SEGMENT_MAP.md</a></strong> — all 112 outputs mapped to physical LEDs.</li>
+<li><strong><a href="https://github.com/g0urav2410/clockwise-smart-clock/blob/master/hardware/GHOSTING_TEST_GUIDE.pdf">GHOSTING_TEST_GUIDE.pdf</a></strong> — the full ghosting
   investigation.</li>
-<li><strong><a href="../firmware/">firmware/</a></strong> — what all of it turned into.</li>
+<li><strong><a href="https://github.com/g0urav2410/clockwise-smart-clock/blob/master/firmware">firmware/</a></strong> — what all of it turned into.</li>
 </ul>
 </article>
 

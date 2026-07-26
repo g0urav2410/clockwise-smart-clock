@@ -773,7 +773,7 @@ would be misread as commands (it blanked the display), so the serial console is
   <strong>asleep</strong>. Flipping the toggle can't break anything.</li>
 <li><strong>On + sensor unplugged:</strong> ~2 s after the stream stops, the console <strong>wakes
   up</strong> — the same command set listed in
-  <a href="firmware_pio/SERIAL_COMMANDS.md">firmware_pio/SERIAL_COMMANDS.md</a>.</li>
+  <a href="https://github.com/g0urav2410/clockwise-smart-clock/blob/master/firmware/SERIAL_COMMANDS.md">firmware/SERIAL_COMMANDS.md</a>.</li>
 </ul>
 <p>USB <em>flashing</em> works regardless of the toggle. Turn it off to return to normal.</p>
 <hr>
@@ -875,7 +875,7 @@ listens on, so most of that output is intentionally suppressed while the
 sensor is active anyway.</p>
 <p><strong>Commands</strong> (<code>POST /api/debugcmd</code>, <code>{"cmd":"..."}</code>) mirror the same set the
 physical console takes (see
-<a href="firmware_pio/SERIAL_COMMANDS.md">firmware_pio/SERIAL_COMMANDS.md</a>) — but
+<a href="https://github.com/g0urav2410/clockwise-smart-clock/blob/master/firmware/SERIAL_COMMANDS.md">firmware/SERIAL_COMMANDS.md</a>) — but
 <code>runDebugCmd()</code> in <code>main.cpp</code> is a deliberately <strong>separate implementation</strong>
 from <code>handleSerialDebug()</code>, not shared code, so this HTTP path can never
 change how the physical console behaves.</p>
@@ -1192,12 +1192,12 @@ doesn't, check the twilight settings — they move each end independently.</p>
 setting carries both the timezone and the sun position, and the clock applies
 that region's daylight saving itself from then on, so setting it once fixes it
 for good. If the clock is deliberately set somewhere else, it is <em>supposed</em> to
-show that place's time. See ISSUES.md #5.</p>
+show that place's time.</p>
 <p><strong>Forgot the WiFi password / need to switch networks.</strong> Use the D2 reset
 button — hold until the 3rd flash, then let go. See
 <a href="#resetting-the-clock">Resetting the clock</a>.</p>
 <hr>
-<p>See <a href="ISSUES.md">ISSUES.md</a> for known problems and <a href="LEFTOFF.md">LEFTOFF.md</a> for
+<p>See the <a href="https://github.com/g0urav2410/clockwise-smart-clock/issues">issue tracker</a> for known problems and
 work in progress.</p>
 </article>
 

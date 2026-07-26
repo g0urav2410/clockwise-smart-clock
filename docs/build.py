@@ -95,9 +95,38 @@ def convert(md_text):
     )
     return _tasklists(html)
 
+REPO = "https://github.com/g0urav2410/clockwise-smart-clock"
+
+def _fix_links(html, md_path):
+    """Repoint links that only make sense inside the repo.
+
+    These pages are rendered into docs/, so a link written as a sibling file
+    reference in the source Markdown -- SEGMENT_MAP.md next to
+    REVERSE_ENGINEERING.md, say -- lands nowhere once the page is on the site.
+    Where the target has its own generated page, point at that; otherwise send
+    the reader to the file on GitHub, which is where the content actually is.
+    """
+    generated = {src: out for src, out, _, _ in PAGES}
+    src_dir = os.path.dirname(md_path)
+
+    def repl(m):
+        href = m.group(1)
+        if href.startswith(("http://", "https://", "mailto:", "#", "/")):
+            return m.group(0)
+        target, _, frag = href.partition("#")
+        if not target:
+            return m.group(0)
+        # resolve relative to the source .md, as the author wrote it
+        resolved = os.path.normpath(os.path.join(src_dir, target)).replace("\\", "/")
+        if resolved in generated:
+            return 'href="%s%s"' % (generated[resolved], ("#" + frag) if frag else "")
+        return 'href="%s/blob/master/%s%s"' % (REPO, resolved, ("#" + frag) if frag else "")
+
+    return re.sub(r'href="([^"]+)"', repl, html)
+
 def build_page(md_path, out_html, title, desc):
     with open(os.path.join(ROOT, md_path), encoding="utf-8") as f:
-        body = convert(f.read())
+        body = _fix_links(convert(f.read()), md_path)
     html = PAGE.format(title=title, desc=desc, nav=NAV, body=body, footer=FOOTER)
     with open(os.path.join(OUT, out_html), "w", encoding="utf-8") as f:
         f.write(html)

@@ -421,7 +421,7 @@ If you do need the console (bench work, a repair), there's a persisted toggle �
   **asleep**. Flipping the toggle can't break anything.
 - **On + sensor unplugged:** ~2 s after the stream stops, the console **wakes
   up** — the same command set listed in
-  [firmware_pio/SERIAL_COMMANDS.md](firmware_pio/SERIAL_COMMANDS.md).
+  [firmware/SERIAL_COMMANDS.md](firmware/SERIAL_COMMANDS.md).
 
 USB *flashing* works regardless of the toggle. Turn it off to return to normal.
 
@@ -488,7 +488,7 @@ sensor is active anyway.
 
 **Commands** (`POST /api/debugcmd`, `{"cmd":"..."}`) mirror the same set the
 physical console takes (see
-[firmware_pio/SERIAL_COMMANDS.md](firmware_pio/SERIAL_COMMANDS.md)) — but
+[firmware/SERIAL_COMMANDS.md](firmware/SERIAL_COMMANDS.md)) — but
 `runDebugCmd()` in `main.cpp` is a deliberately **separate implementation**
 from `handleSerialDebug()`, not shared code, so this HTTP path can never
 change how the physical console behaves.
@@ -822,7 +822,7 @@ doesn't, check the twilight settings — they move each end independently.
 setting carries both the timezone and the sun position, and the clock applies
 that region's daylight saving itself from then on, so setting it once fixes it
 for good. If the clock is deliberately set somewhere else, it is *supposed* to
-show that place's time. See ISSUES.md #5.
+show that place's time.
 
 **Forgot the WiFi password / need to switch networks.** Use the D2 reset
 button — hold until the 3rd flash, then let go. See
@@ -830,5 +830,5 @@ button — hold until the 3rd flash, then let go. See
 
 ---
 
-See [ISSUES.md](ISSUES.md) for known problems and [LEFTOFF.md](LEFTOFF.md) for
+See the [issue tracker](https://github.com/g0urav2410/clockwise-smart-clock/issues) for known problems and
 work in progress.
