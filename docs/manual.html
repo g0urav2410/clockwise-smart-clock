@@ -803,7 +803,7 @@ closest useful equivalent, shown in <strong>Settings → Device → Device healt
 </tr>
 <tr>
 <td>Main loop rate</td>
-<td>How many times/sec the firmware's main loop completes. The closest thing to "how busy is it" — dips while the firmware is mid-exchange with the sensor (a settings read, a threshold save) or during an OTA. Serving HTTP no longer affects it: the web server is asynchronous.</td>
+<td>How many times/sec the firmware's main loop completes. The closest thing to "how busy is it" — dips while the firmware is mid-exchange with the sensor (a settings read, a threshold save) or during an OTA. Serving HTTP no longer affects it: the web server is asynchronous. <strong>Only compare this against itself within one firmware version.</strong> Each build has its own baseline (the chip runs code from flash through a small instruction cache, and rebuilding shifts the layout), so a lower number after an update is normal and means nothing. A sudden drop <em>without</em> a firmware change is the signal worth acting on.</td>
 </tr>
 <tr>
 <td>CPU speed</td>
@@ -1025,6 +1025,17 @@ recoverable only over USB — which, with the sensor connected, means unplugging
 the sensor first. The app always sends it.</p>
 <p>Note the file field is <strong><code>image</code></strong>; the app sends <code>firmware</code>. Either works — the
 server takes whichever file part it's given.</p>
+<p><strong>Don't update during a power cut, and this is not paranoia.</strong> After the upload
+finishes and the clock replies "Update Success! Rebooting...", its bootloader
+still has to copy the new image into place on the next boot. Losing power during
+those couple of seconds leaves a partial image and a clock that boots to a dark
+display and no network — recovered only by USB reflash (sensor disconnected
+first). This has happened once, in exactly that way.</p>
+<p>The <code>md5</code> field does <strong>not</strong> protect against this. It verifies what arrived over
+the network, and that part was fine; the damage happens afterwards, during the
+bootloader's own write. Nothing in firmware can close that window. If mains
+power where the clock lives is unreliable, update at a time it's stable — and
+your settings survive regardless, since a reflash doesn't erase the filesystem.</p>
 <hr>
 <h2 id="backup-and-restore">Backup and restore</h2>
 <p><strong>Settings → Device → Backup &amp; restore.</strong> <em>Back up</em> writes every setting to a

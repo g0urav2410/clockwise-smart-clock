@@ -438,7 +438,7 @@ closest useful equivalent, shown in **Settings → Device → Device health**:
 | Free memory | RAM headroom. Steadily shrinking over days/weeks would mean a leak — a single reading swinging around minute to minute is normal and not the same thing. |
 | Memory fragmentation | How chopped-up the free RAM is, as a %. A live, noisy snapshot (bounces with whatever the clock is doing at that instant). It's derived from the two numbers either side of it rather than measured on its own, so prefer *Largest free block* when actually investigating. |
 | Largest free block | The biggest single run of free bytes, and the number that really decides whether the next allocation succeeds. Free memory can look comfortable while being scattered into holes too small to use — if this figure falls while free memory holds steady, that's fragmentation for real. Firmware 0.3.1+. |
-| Main loop rate | How many times/sec the firmware's main loop completes. The closest thing to "how busy is it" — dips while the firmware is mid-exchange with the sensor (a settings read, a threshold save) or during an OTA. Serving HTTP no longer affects it: the web server is asynchronous. |
+| Main loop rate | How many times/sec the firmware's main loop completes. The closest thing to "how busy is it" — dips while the firmware is mid-exchange with the sensor (a settings read, a threshold save) or during an OTA. Serving HTTP no longer affects it: the web server is asynchronous. **Only compare this against itself within one firmware version.** Each build has its own baseline (the chip runs code from flash through a small instruction cache, and rebuilding shifts the layout), so a lower number after an update is normal and means nothing. A sudden drop *without* a firmware change is the signal worth acting on. |
 | CPU speed | Fixed setting (80/160MHz), not a live load. |
 | Firmware storage used | Flash space the firmware occupies vs. what's left. |
 | Last reboot cause | Power-on, crash/watchdog, or a software restart (e.g. after OTA). |
@@ -625,6 +625,19 @@ the sensor first. The app always sends it.
 
 Note the file field is **`image`**; the app sends `firmware`. Either works — the
 server takes whichever file part it's given.
+
+**Don't update during a power cut, and this is not paranoia.** After the upload
+finishes and the clock replies "Update Success! Rebooting...", its bootloader
+still has to copy the new image into place on the next boot. Losing power during
+those couple of seconds leaves a partial image and a clock that boots to a dark
+display and no network — recovered only by USB reflash (sensor disconnected
+first). This has happened once, in exactly that way.
+
+The `md5` field does **not** protect against this. It verifies what arrived over
+the network, and that part was fine; the damage happens afterwards, during the
+bootloader's own write. Nothing in firmware can close that window. If mains
+power where the clock lives is unreliable, update at a time it's stable — and
+your settings survive regardless, since a reflash doesn't erase the filesystem.
 
 ---
 
