@@ -923,7 +923,7 @@ also drives a persistent warning banner if it's ever left on.</p>
 </tr>
 <tr>
 <td><code>POST /api/sensor/gate</code></td>
-<td><code>{"gate":N, "motionThresholdDb":x, "microThresholdDb":y, "save":true}</code> — writes one gate without touching the other 15</td>
+<td><code>{"gate":N, "triggerThresholdDb":x, "motionlessThresholdDb":y, "save":true}</code> — writes one gate without touching the other 15</td>
 </tr>
 <tr>
 <td><code>POST /api/sensor/calibrate</code></td>
@@ -958,7 +958,7 @@ gate, ~10.5m+) doesn't persist via the sensor's normal save command
 https://ask.hlktech.net/questions/10010000000000503, who gave a workaround
 (set the value, read it back, set it again, then exit config mode without
 the normal save command) that's empirically verified to work across a real
-power cycle. Implemented as <code>LD2402::persistGate15MicroThresholdDb()</code>, used
+power cycle. Implemented as <code>LD2402::persistGate15MotionlessThresholdDb()</code>, used
 automatically whenever gate 15's micro threshold is saved — nothing special
 to do from the app; it just works like every other gate now. (Their
 explanation of <em>why</em> it works doesn't match the actual documented protocol,
