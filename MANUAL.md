@@ -518,7 +518,7 @@ On the hardware UART, engineering mode — full data. Controlled from
 | `GET /api/sensor/config` | firmware, max distance, disappearance delay, power-interference status |
 | `POST /api/sensor/config` | set max distance / delay / mode / thresholds (`save:true` also commits to the sensor's flash) |
 | `GET /api/sensor/thresholds` | all 16 motion + 16 micro per-gate thresholds |
-| `POST /api/sensor/gate` | `{"gate":N, "motionThresholdDb":x, "microThresholdDb":y, "save":true}` — writes one gate without touching the other 15 |
+| `POST /api/sensor/gate` | `{"gate":N, "triggerThresholdDb":x, "motionlessThresholdDb":y, "save":true}` — writes one gate without touching the other 15 |
 | `POST /api/sensor/calibrate` | start auto-generating thresholds for the room (returns instantly — see Calibrating below) |
 | `GET /api/sensor/calibrate/progress` | live status of a run started above: `running`, `done`, `percent`, and once done `ok`/`interference` |
 | `POST /api/sensor/autogain` | correct a saturated front-end |
@@ -544,7 +544,7 @@ gate, ~10.5m+) doesn't persist via the sensor's normal save command
 https://ask.hlktech.net/questions/10010000000000503, who gave a workaround
 (set the value, read it back, set it again, then exit config mode without
 the normal save command) that's empirically verified to work across a real
-power cycle. Implemented as `LD2402::persistGate15MicroThresholdDb()`, used
+power cycle. Implemented as `LD2402::persistGate15MotionlessThresholdDb()`, used
 automatically whenever gate 15's micro threshold is saved — nothing special
 to do from the app; it just works like every other gate now. (Their
 explanation of *why* it works doesn't match the actual documented protocol,
