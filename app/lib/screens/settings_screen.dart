@@ -476,8 +476,8 @@ class _BackupCardState extends State<_BackupCard> {
         final patch = <String, dynamic>{
           if (sensor?['maxDistanceM'] != null) 'maxDistanceM': sensor!['maxDistanceM'],
           if (sensor?['disappearDelaySec'] != null) 'disappearDelaySec': sensor!['disappearDelaySec'],
-          if (th?['motionThresholdDb'] != null) 'motionThresholdDb': th!['motionThresholdDb'],
-          if (th?['microThresholdDb'] != null) 'microThresholdDb': th!['microThresholdDb'],
+          if (th?['triggerThresholdDb'] != null) 'triggerThresholdDb': th!['triggerThresholdDb'],
+          if (th?['motionlessThresholdDb'] != null) 'motionlessThresholdDb': th!['motionlessThresholdDb'],
         };
         if (patch.isNotEmpty) {
           setState(() => _status = 'Restoring sensor tuning…');

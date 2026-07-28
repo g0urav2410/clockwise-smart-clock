@@ -59,7 +59,7 @@
 #include "LD2402.h"
 
 
-#define FW_VERSION "0.3.1"   // 0.3.1: single-allocation JSON responses + maxFreeBlock
+#define FW_VERSION "0.3.2"   // 0.3.2: radar threshold API renamed motion/micro -> trigger/motionless
                              // 0.3.0: web server moved to ESPAsyncWebServer
 
 // WiFi credentials live in cfg.json now, set by the custom setup portal
@@ -171,7 +171,7 @@ struct Config {
     // duplicated here.
     //
     // Full data by default: presence + distance + all 32 energy gates
-    // (motion + micro-motion). The switch into this mode was previously
+    // (trigger + motionless). The switch into this mode was previously
     // broken by a malformed setOutputMode command (missing the 2-byte command
     // value -- see LD2402::setOutputMode), which is what made engineering mode
     // silence the sensor. With that fixed the switch is clean, so full data is
@@ -2129,11 +2129,11 @@ void apiSensorGet(AsyncWebServerRequest *request) {
     doc["msSinceLastByte"] = radar.lastByteMs() == 0 ? -1
                               : (long)(millis() - radar.lastByteMs());
     if (radar.haveEnergyGates()) {
-        JsonArray me = doc["motionEnergyDb"].to<JsonArray>();
-        JsonArray xe = doc["microEnergyDb"].to<JsonArray>();
+        JsonArray me = doc["triggerEnergyDb"].to<JsonArray>();
+        JsonArray xe = doc["motionlessEnergyDb"].to<JsonArray>();
         for (uint8_t i = 0; i < 16; i++) {
-            me.add(radar.motionEnergyDb(i));
-            xe.add(radar.microEnergyDb(i));
+            me.add(radar.triggerEnergyDb(i));
+            xe.add(radar.motionlessEnergyDb(i));
         }
     }
     request->send(200, "application/json", jsonToString(doc));
@@ -2185,7 +2185,7 @@ static String doSensorConfigGet(int &status) {
     return jsonToString(doc);
 }
 
-// The 16 per-gate motion + 16 micro-motion thresholds, on demand. Separate
+// The 16 per-gate trigger + 16 motionless thresholds, on demand. Separate
 // from the light config read because it's 32 serial round-trips -- fine for a
 // deliberate "load advanced tuning" tap, too heavy to fold into the settings
 // screen opening. Same permissive enter/always-exit pattern.
@@ -2197,13 +2197,13 @@ void apiSensorThresholdsGet(AsyncWebServerRequest *request) {
 static String doSensorThresholdsGet(int &status) {
     radar.enableConfig(2500);
     JsonDocument doc;
-    JsonArray mt = doc["motionThresholdDb"].to<JsonArray>();
-    JsonArray xt = doc["microThresholdDb"].to<JsonArray>();
+    JsonArray mt = doc["triggerThresholdDb"].to<JsonArray>();
+    JsonArray xt = doc["motionlessThresholdDb"].to<JsonArray>();
     bool any = false;
     for (uint8_t i = 0; i < 16; i++) {
         float v;
-        if (radar.readMotionThresholdDb(i, v)) { mt.add(v); any = true; } else mt.add(nullptr);
-        if (radar.readMicroThresholdDb(i, v))  { xt.add(v); any = true; } else xt.add(nullptr);
+        if (radar.readTriggerThresholdDb(i, v)) { mt.add(v); any = true; } else mt.add(nullptr);
+        if (radar.readMotionlessThresholdDb(i, v))  { xt.add(v); any = true; } else xt.add(nullptr);
     }
     radar.endConfig(300);
     if (!any) { status = 504; return "{\"error\":\"sensor not responding\"}"; }
@@ -2261,31 +2261,31 @@ static String doSensorConfigPost(int &status) {
     // gate-specific needs handling here. Falls back to the old per-element
     // write for a non-standard array length (anything other than exactly 16),
     // which saveAllThresholds() doesn't support.
-    bool haveMotion = doc["motionThresholdDb"].is<JsonArray>() && doc["motionThresholdDb"].as<JsonArray>().size() == 16;
-    bool haveMicro  = doc["microThresholdDb"].is<JsonArray>()  && doc["microThresholdDb"].as<JsonArray>().size() == 16;
-    if (haveMotion || haveMicro) {
-        float motionDb[16], microDb[16];
-        if (haveMotion) { uint8_t i = 0; for (JsonVariant v : doc["motionThresholdDb"].as<JsonArray>()) motionDb[i++] = v.as<float>(); }
-        if (haveMicro)  { uint8_t i = 0; for (JsonVariant v : doc["microThresholdDb"].as<JsonArray>())  microDb[i++]  = v.as<float>(); }
+    bool haveTrigger = doc["triggerThresholdDb"].is<JsonArray>() && doc["triggerThresholdDb"].as<JsonArray>().size() == 16;
+    bool haveMotionless  = doc["motionlessThresholdDb"].is<JsonArray>()  && doc["motionlessThresholdDb"].as<JsonArray>().size() == 16;
+    if (haveTrigger || haveMotionless) {
+        float triggerDb[16], motionlessDb[16];
+        if (haveTrigger) { uint8_t i = 0; for (JsonVariant v : doc["triggerThresholdDb"].as<JsonArray>()) triggerDb[i++] = v.as<float>(); }
+        if (haveMotionless)  { uint8_t i = 0; for (JsonVariant v : doc["motionlessThresholdDb"].as<JsonArray>())  motionlessDb[i++]  = v.as<float>(); }
         if (save) {
-            saved &= radar.saveAllThresholds(haveMotion ? motionDb : nullptr, haveMicro ? microDb : nullptr);
+            saved &= radar.saveAllThresholds(haveTrigger ? triggerDb : nullptr, haveMotionless ? motionlessDb : nullptr);
             wroteOk &= saved;
         } else {
             radar.enableConfig(2500);
-            if (haveMotion) for (uint8_t i = 0; i < 16; i++) wroteOk &= radar.setMotionThresholdDb(i, motionDb[i]);
-            if (haveMicro)  for (uint8_t i = 0; i < 16; i++) wroteOk &= radar.setMicroThresholdDb(i, microDb[i]);
+            if (haveTrigger) for (uint8_t i = 0; i < 16; i++) wroteOk &= radar.setTriggerThresholdDb(i, triggerDb[i]);
+            if (haveMotionless)  for (uint8_t i = 0; i < 16; i++) wroteOk &= radar.setMotionlessThresholdDb(i, motionlessDb[i]);
             radar.endConfig();
         }
     } else {
         // Non-standard array length (rare) -- old positional-from-0 behavior.
         radar.enableConfig(2500);
-        if (doc["motionThresholdDb"].is<JsonArray>()) {
+        if (doc["triggerThresholdDb"].is<JsonArray>()) {
             uint8_t i = 0;
-            for (JsonVariant v : doc["motionThresholdDb"].as<JsonArray>()) { if (i >= 16) break; wroteOk &= radar.setMotionThresholdDb(i++, v.as<float>()); }
+            for (JsonVariant v : doc["triggerThresholdDb"].as<JsonArray>()) { if (i >= 16) break; wroteOk &= radar.setTriggerThresholdDb(i++, v.as<float>()); }
         }
-        if (doc["microThresholdDb"].is<JsonArray>()) {
+        if (doc["motionlessThresholdDb"].is<JsonArray>()) {
             uint8_t i = 0;
-            for (JsonVariant v : doc["microThresholdDb"].as<JsonArray>()) { if (i >= 16) break; wroteOk &= radar.setMicroThresholdDb(i++, v.as<float>()); }
+            for (JsonVariant v : doc["motionlessThresholdDb"].as<JsonArray>()) { if (i >= 16) break; wroteOk &= radar.setMotionlessThresholdDb(i++, v.as<float>()); }
         }
         if (save) saved = radar.saveParameters(8000);
         radar.endConfig();
@@ -2337,21 +2337,21 @@ static String doSensorGatePost(int &status) {
     bool save = doc["save"] | false;
     bool ok = true;
     if (save) {
-        // setAndSaveMotionThresholdDb()/setAndSaveMicroThresholdDb() each do
+        // setAndSaveTriggerThresholdDb()/setAndSaveMotionlessThresholdDb() each do
         // their own set-and-persist in one call (including routing gate 15's
-        // micro threshold through its own known-quirk workaround
+        // motionless threshold through its own known-quirk workaround
         // automatically) -- nothing gate-15-specific needs handling here.
-        if (doc["motionThresholdDb"].is<float>())
-            ok &= radar.setAndSaveMotionThresholdDb((uint8_t)gate, doc["motionThresholdDb"]);
-        if (doc["microThresholdDb"].is<float>())
-            ok &= radar.setAndSaveMicroThresholdDb((uint8_t)gate, doc["microThresholdDb"]);
+        if (doc["triggerThresholdDb"].is<float>())
+            ok &= radar.setAndSaveTriggerThresholdDb((uint8_t)gate, doc["triggerThresholdDb"]);
+        if (doc["motionlessThresholdDb"].is<float>())
+            ok &= radar.setAndSaveMotionlessThresholdDb((uint8_t)gate, doc["motionlessThresholdDb"]);
     } else {
         // Live-only: no persistence attempted, so no quirk to route around.
         radar.enableConfig(2500);
-        if (doc["motionThresholdDb"].is<float>())
-            ok &= radar.setMotionThresholdDb((uint8_t)gate, doc["motionThresholdDb"]);
-        if (doc["microThresholdDb"].is<float>())
-            ok &= radar.setMicroThresholdDb((uint8_t)gate, doc["microThresholdDb"]);
+        if (doc["triggerThresholdDb"].is<float>())
+            ok &= radar.setTriggerThresholdDb((uint8_t)gate, doc["triggerThresholdDb"]);
+        if (doc["motionlessThresholdDb"].is<float>())
+            ok &= radar.setMotionlessThresholdDb((uint8_t)gate, doc["motionlessThresholdDb"]);
         radar.endConfig();
     }
 

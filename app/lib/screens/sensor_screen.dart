@@ -448,8 +448,8 @@ class _ConfigCardState extends State<_ConfigCard> {
   late int _delay = widget.cfg.disappearDelaySec;
   bool _busy = false;
   bool _expanded = false;
-  late List<double> _motionTh = List.of(widget.cfg.motionThresholdDb);
-  late List<double> _microTh = List.of(widget.cfg.microThresholdDb);
+  late List<double> _triggerTh = List.of(widget.cfg.triggerThresholdDb);
+  late List<double> _motionlessTh = List.of(widget.cfg.motionlessThresholdDb);
 
   Future<void> _apply({bool save = false}) async {
     final api = widget.apiOf();
@@ -459,8 +459,8 @@ class _ConfigCardState extends State<_ConfigCard> {
       final r = await api.setSensorConfig({
         'maxDistanceM': _maxDist,
         'disappearDelaySec': _delay,
-        if (_motionTh.length == 16) 'motionThresholdDb': _motionTh,
-        if (_microTh.length == 16) 'microThresholdDb': _microTh,
+        if (_triggerTh.length == 16) 'triggerThresholdDb': _triggerTh,
+        if (_motionlessTh.length == 16) 'motionlessThresholdDb': _motionlessTh,
       }, save: save);
       if (!r.ok) {
         if (mounted) showToast(context, 'Sensor rejected the write');
@@ -509,7 +509,7 @@ class _ConfigCardState extends State<_ConfigCard> {
               child: Text('⚠ Power interference detected on the sensor',
                   style: TextStyle(fontSize: 11, color: Colors.orange.shade400)),
             ),
-          if (_motionTh.length == 16 && _microTh.length == 16) ...[
+          if (_triggerTh.length == 16 && _motionlessTh.length == 16) ...[
             const SizedBox(height: 4),
             InkWell(
               onTap: () => setState(() => _expanded = !_expanded),
@@ -526,13 +526,13 @@ class _ConfigCardState extends State<_ConfigCard> {
                   child: Row(children: [
                     SizedBox(width: 18, child: Text('$i', style: TextStyle(fontSize: 10, color: c.muted))),
                     Expanded(
-                      child: _thresholdSlider('motion', _motionTh[i], c,
-                          (v) => setState(() => _motionTh[i] = v)),
+                      child: _thresholdSlider('trigger', _triggerTh[i], c,
+                          (v) => setState(() => _triggerTh[i] = v)),
                     ),
                     const SizedBox(width: 6),
                     Expanded(
-                      child: _thresholdSlider('micro', _microTh[i], c,
-                          (v) => setState(() => _microTh[i] = v)),
+                      child: _thresholdSlider('motionless', _motionlessTh[i], c,
+                          (v) => setState(() => _motionlessTh[i] = v)),
                     ),
                   ]),
                 ),
@@ -783,7 +783,7 @@ class _SerialDebugCard extends StatelessWidget {
 }
 
 /// Per-gate threshold tuning. For each ~0.7 m distance slice you set the
-/// "detect" level for movement and for micro-motion separately, watching the
+/// "detect" level for movement and for motionless targets separately, watching the
 /// live signal against it. Loaded on demand (32 reads) so it doesn't slow the
 /// screen down for people who never touch it.
 class _GateTuningCard extends StatefulWidget {
@@ -817,19 +817,19 @@ class _GateTuningCardState extends State<_GateTuningCard> {
   // while just looking at the bars.
   bool _editMode = false;
   String? _error;
-  List<double> _motion = [];
-  List<double> _micro = [];
+  List<double> _trigger = [];
+  List<double> _motionless = [];
   // What's actually on the sensor right now (as of the last load/save) --
-  // compared against _motion/_micro to know whether there's anything unsaved
+  // compared against _trigger/_motionless to know whether there's anything unsaved
   // to send. Saving unchanged values is a pointless flash write.
-  List<double> _savedMotion = [];
-  List<double> _savedMicro = [];
+  List<double> _savedTrigger = [];
+  List<double> _savedMotionless = [];
   static const double _maxDb = 95;   // sensor's documented threshold range is 0-95 dB
 
   bool _gateDirty(int i) =>
-      i >= _savedMotion.length || i >= _savedMicro.length ||
-      _motion[i] != _savedMotion[i] || _micro[i] != _savedMicro[i];
-  bool get _anyDirty => List.generate(_motion.length, (i) => i).any(_gateDirty);
+      i >= _savedTrigger.length || i >= _savedMotionless.length ||
+      _trigger[i] != _savedTrigger[i] || _motionless[i] != _savedMotionless[i];
+  bool get _anyDirty => List.generate(_trigger.length, (i) => i).any(_gateDirty);
 
   // One button now does both: turns Full data on (if it isn't already -- no
   // point loading thresholds you can't watch live) and loads them. Used to be
@@ -848,10 +848,10 @@ class _GateTuningCardState extends State<_GateTuningCard> {
       setState(() {
         // null (a gate that didn't read) falls back to a sane mid value so the
         // slider is still usable rather than pinned at 0.
-        _motion = t.motion.map((v) => v ?? 35.0).toList();
-        _micro = t.micro.map((v) => v ?? 35.0).toList();
-        _savedMotion = List.of(_motion);
-        _savedMicro = List.of(_micro);
+        _trigger = t.trigger.map((v) => v ?? 35.0).toList();
+        _motionless = t.motionless.map((v) => v ?? 35.0).toList();
+        _savedTrigger = List.of(_trigger);
+        _savedMotionless = List.of(_motionless);
         _loading = false;
       });
     } catch (e) {
@@ -861,15 +861,15 @@ class _GateTuningCardState extends State<_GateTuningCard> {
 
   Future<void> _save() async {
     final api = widget.apiOf();
-    if (api == null || _motion.length != 16 || _micro.length != 16) return;
+    if (api == null || _trigger.length != 16 || _motionless.length != 16) return;
     setState(() => _saving = true);
     try {
       await api.setSensorConfig({
-        'motionThresholdDb': _motion,
-        'microThresholdDb': _micro,
+        'triggerThresholdDb': _trigger,
+        'motionlessThresholdDb': _motionless,
       }, save: true);
-      _savedMotion = List.of(_motion);
-      _savedMicro = List.of(_micro);
+      _savedTrigger = List.of(_trigger);
+      _savedMotionless = List.of(_motionless);
       if (mounted) showToast(context, 'Saved to sensor');
     } catch (e) {
       if (mounted) showToast(context, 'Failed: $e');
@@ -881,7 +881,7 @@ class _GateTuningCardState extends State<_GateTuningCard> {
   @override
   Widget build(BuildContext context) {
     final c = Theme.of(context).extension<ClockColors>()!;
-    final loaded = _motion.length == 16 && _micro.length == 16;
+    final loaded = _trigger.length == 16 && _motionless.length == 16;
     final live = widget.liveOf();
 
     return GlassCard(
@@ -929,8 +929,8 @@ class _GateTuningCardState extends State<_GateTuningCard> {
             const SizedBox(height: 8),
             for (int i = 0; i < 16; i++)
               _gateRow(c, i,
-                  motionEnergy: (live != null && i < live.motionEnergyDb.length) ? live.motionEnergyDb[i] : null,
-                  microEnergy: (live != null && i < live.microEnergyDb.length) ? live.microEnergyDb[i] : null),
+                  triggerEnergy: (live != null && i < live.triggerEnergyDb.length) ? live.triggerEnergyDb[i] : null,
+                  motionlessEnergy: (live != null && i < live.motionlessEnergyDb.length) ? live.motionlessEnergyDb[i] : null),
             if (_editMode) ...[
               const SizedBox(height: 4),
               Row(children: [
@@ -965,14 +965,14 @@ class _GateTuningCardState extends State<_GateTuningCard> {
     if (api == null) return;
     setState(() => _savingGate.add(i));
     try {
-      final r = await api.setSensorGate(i, motionDb: _motion[i], microDb: _micro[i], save: true);
+      final r = await api.setSensorGate(i, triggerDb: _trigger[i], motionlessDb: _motionless[i], save: true);
       if (!r.ok) {
         if (mounted) showToast(context, 'Gate $i: sensor rejected the write');
       } else if (!r.saved) {
         if (mounted) showToast(context, 'Gate $i applied live, but save to sensor flash failed');
       } else {
-        _savedMotion[i] = _motion[i];
-        _savedMicro[i] = _micro[i];
+        _savedTrigger[i] = _trigger[i];
+        _savedMotionless[i] = _motionless[i];
         if (mounted) showToast(context, 'Gate $i saved');
       }
     } catch (e) {
@@ -982,7 +982,7 @@ class _GateTuningCardState extends State<_GateTuningCard> {
     }
   }
 
-  Widget _gateRow(ClockColors c, int i, {double? motionEnergy, double? microEnergy}) {
+  Widget _gateRow(ClockColors c, int i, {double? triggerEnergy, double? motionlessEnergy}) {
     final saving = _savingGate.contains(i);
     final dirty = _gateDirty(i);
     // Gates starting beyond the configured max distance still stream live
@@ -1025,10 +1025,10 @@ class _GateTuningCardState extends State<_GateTuningCard> {
                 ),
               ),
           ]),
-          _thresholdRow(c, 'Move', c.accent, motionEnergy, _motion[i],
-              (v) => setState(() => _motion[i] = v)),
-          _thresholdRow(c, 'Still', c.presence, microEnergy, _micro[i],
-              (v) => setState(() => _micro[i] = v)),
+          _thresholdRow(c, 'Move', c.accent, triggerEnergy, _trigger[i],
+              (v) => setState(() => _trigger[i] = v)),
+          _thresholdRow(c, 'Still', c.presence, motionlessEnergy, _motionless[i],
+              (v) => setState(() => _motionless[i] = v)),
         ],
       ),
       ),

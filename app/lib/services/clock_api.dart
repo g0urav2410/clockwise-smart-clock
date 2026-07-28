@@ -118,15 +118,15 @@ class ClockApi {
     return (ok: j['ok'] == true, saved: j['saved'] == true);
   }
 
-  /// The 16 per-gate motion + micro thresholds, on demand (32 round-trips on
-  /// the clock's side, so it's a deliberate load, not part of the settings
+  /// The 16 per-gate trigger + motionless thresholds, on demand (32 round-trips
+  /// on the clock's side, so it's a deliberate load, not part of the settings
   /// screen opening). A null entry means that gate didn't read back.
-  Future<({List<double?> motion, List<double?> micro})> sensorThresholds() async {
+  Future<({List<double?> trigger, List<double?> motionless})> sensorThresholds() async {
     final j = await _get('/api/sensor/thresholds');
     List<double?> parse(String k) => ((j[k] as List?) ?? [])
         .map((v) => v == null ? null : (v as num).toDouble())
         .toList();
-    return (motion: parse('motionThresholdDb'), micro: parse('microThresholdDb'));
+    return (trigger: parse('triggerThresholdDb'), motionless: parse('motionlessThresholdDb'));
   }
 
   /// Writes one gate's threshold(s) without touching any other gate — unlike
@@ -136,11 +136,11 @@ class ClockApi {
   /// whether the write (and, if requested, the flash save) actually
   /// succeeded -- the clock accepts the HTTP request even when the sensor
   /// write fails.
-  Future<({bool ok, bool saved})> setSensorGate(int gate, {double? motionDb, double? microDb, bool save = false}) async {
+  Future<({bool ok, bool saved})> setSensorGate(int gate, {double? triggerDb, double? motionlessDb, bool save = false}) async {
     final j = await _post('/api/sensor/gate', {
       'gate': gate,
-      if (motionDb != null) 'motionThresholdDb': motionDb,
-      if (microDb != null) 'microThresholdDb': microDb,
+      if (triggerDb != null) 'triggerThresholdDb': triggerDb,
+      if (motionlessDb != null) 'motionlessThresholdDb': motionlessDb,
       if (save) 'save': true,
     });
     return (ok: j['ok'] == true, saved: j['saved'] == true);
@@ -194,7 +194,7 @@ class ClockApi {
 class SensorState {
   final bool connected, presence, moving, still, engineering;
   final int distanceCm;
-  final List<double> motionEnergyDb, microEnergyDb;
+  final List<double> triggerEnergyDb, motionlessEnergyDb;
 
   SensorState({
     required this.connected,
@@ -203,8 +203,8 @@ class SensorState {
     required this.still,
     required this.engineering,
     required this.distanceCm,
-    this.motionEnergyDb = const [],
-    this.microEnergyDb = const [],
+    this.triggerEnergyDb = const [],
+    this.motionlessEnergyDb = const [],
   });
 
   factory SensorState.fromJson(Map<String, dynamic> j) => SensorState(
@@ -214,10 +214,10 @@ class SensorState {
         still: j['still'] == true,
         engineering: j['engineering'] == true,
         distanceCm: (j['distanceCm'] ?? 0) as int,
-        motionEnergyDb: ((j['motionEnergyDb'] as List?) ?? [])
+        triggerEnergyDb: ((j['triggerEnergyDb'] as List?) ?? [])
             .map((v) => (v as num).toDouble())
             .toList(),
-        microEnergyDb: ((j['microEnergyDb'] as List?) ?? [])
+        motionlessEnergyDb: ((j['motionlessEnergyDb'] as List?) ?? [])
             .map((v) => (v as num).toDouble())
             .toList(),
       );
@@ -232,7 +232,7 @@ class SensorConfig {
   final int disappearDelaySec;
   final int powerInterference; // 0 not run, 1 clear, 2 interference
   final bool engineering;
-  final List<double> motionThresholdDb, microThresholdDb;
+  final List<double> triggerThresholdDb, motionlessThresholdDb;
 
   SensorConfig({
     this.firmware,
@@ -241,8 +241,8 @@ class SensorConfig {
     required this.disappearDelaySec,
     required this.powerInterference,
     required this.engineering,
-    this.motionThresholdDb = const [],
-    this.microThresholdDb = const [],
+    this.triggerThresholdDb = const [],
+    this.motionlessThresholdDb = const [],
   });
 
   factory SensorConfig.fromJson(Map<String, dynamic> j) => SensorConfig(
@@ -252,10 +252,10 @@ class SensorConfig {
         disappearDelaySec: (j['disappearDelaySec'] ?? 5) as int,
         powerInterference: (j['powerInterference'] ?? 0) as int,
         engineering: j['engineering'] == true,
-        motionThresholdDb: ((j['motionThresholdDb'] as List?) ?? [])
+        triggerThresholdDb: ((j['triggerThresholdDb'] as List?) ?? [])
             .map((v) => (v as num).toDouble())
             .toList(),
-        microThresholdDb: ((j['microThresholdDb'] as List?) ?? [])
+        motionlessThresholdDb: ((j['motionlessThresholdDb'] as List?) ?? [])
             .map((v) => (v as num).toDouble())
             .toList(),
       );
