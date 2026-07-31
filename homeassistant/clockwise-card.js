@@ -301,9 +301,15 @@ class ClockwiseCard extends HTMLElement {
     // Single-digit minutes sit next to the colon, outer slot blank -- matches
     // the physical clock's actual LED layout (near-colon slot lights first,
     // not the far one). On the hour (minute 0), both go dark, same as the
-    // real face. ' ' renders as a blank spacer in digitsHTML.
+    // real face. ' ' renders as a blank spacer in digitsHTML. Only applies
+    // when the clock's own "leading zero on minutes" setting is off -- with
+    // it on, the physical face always shows two real digits ("00"-"59"), and
+    // this card has to match or it silently disagrees with the real clock.
+    const zeroPad = this._state('binary_sensor', 'zeropad') === 'on';
     const mMin = t[1] !== undefined ? Number(t[1]) : null;
-    const mDisplay = mMin === null ? '' : (mMin === 0 ? '  ' : (mMin < 10 ? mMin + ' ' : String(mMin)));
+    const mDisplay = mMin === null ? '' : (zeroPad
+      ? String(mMin).padStart(2, '0')
+      : (mMin === 0 ? '  ' : (mMin < 10 ? mMin + ' ' : String(mMin))));
     q('#cw-m').innerHTML = digitsHTML(mDisplay, 120);
 
     // date "YYYY-MM-DD"
