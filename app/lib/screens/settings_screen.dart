@@ -14,6 +14,7 @@ import '../services/clock_controller.dart';
 import '../theme/app_theme.dart';
 import '../widgets/clock_card.dart';
 import '../widgets/location_sheet.dart';
+import '../widgets/number_stepper.dart';
 import 'add_device_screen.dart';
 import 'debug_screen.dart';
 import 'device_log_screen.dart';
@@ -286,6 +287,38 @@ class DevicePage extends StatelessWidget {
               ),
             ]),
           ),
+          // Only shown when the clock actually has the setting. The ESP8266
+          // keeps its radio awake unconditionally and sends no such field, so
+          // on that clock this card simply isn't there rather than offering a
+          // switch that would do nothing.
+          if (ctl.config?.wifiPowerSave != null)
+            GlassCard(
+              child: Row(children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('WiFi power saving',
+                          style: TextStyle(fontSize: 13, color: c.title)),
+                      const SizedBox(height: 2),
+                      Text(
+                        'Lets the radio nap between messages. Runs the clock '
+                        'noticeably cooler, at the cost of a fraction of a '
+                        'second before it answers the app or Home Assistant. '
+                        'Watch the CPU temperature below to judge it.',
+                        style: TextStyle(fontSize: 11, color: c.muted),
+                      ),
+                    ],
+                  ),
+                ),
+                Switch(
+                  value: ctl.config?.wifiPowerSave ?? false,
+                  onChanged: ctl.isConnected && ctl.config != null
+                      ? (v) => ctl.patchConfig({'wifiPowerSave': v})
+                      : null,
+                ),
+              ]),
+            ),
           GlassCard(
             child: Column(children: [
               _action(context, Icons.edit_outlined, 'Rename clock',
@@ -817,7 +850,42 @@ class _DeviceHealthCard extends StatelessWidget {
           // this is what an allocation actually has to fit into.
           if (s?.maxFreeBlock != null)
             _kv(c, 'Largest free block', '${(s!.maxFreeBlock! / 1024).toStringAsFixed(1)} KB'),
+          // Lowest the free memory has ever been since boot. Free memory right
+          // now can look healthy minutes after it nearly ran out.
+          if (s?.minFreeHeap != null)
+            _kv(c, 'Lowest free memory', '${(s!.minFreeHeap! / 1024).toStringAsFixed(1)} KB'),
+          // Each board reports what it actually has. The ESP8266 has one loop
+          // and no way to measure load against it, so it sends a loop rate; the
+          // ESP32-C3 has a scheduler and an on-die sensor, so it sends real CPU
+          // load and a temperature instead. Neither sends the other's, and a
+          // missing row here means "this board can't", not "something failed".
           if (s?.loopHz != null) _kv(c, 'Main loop rate', '${s!.loopHz} Hz'),
+          if (s?.cpuPct != null) _kv(c, 'CPU load', '${s!.cpuPct}%'),
+          if (s?.cpuTempC != null)
+            _kv(c, 'CPU temperature', '${s!.cpuTempC!.toStringAsFixed(1)} °C',
+                valueColor: s.cpuTempC! >= 70 ? c.amber : null),
+          if (s?.taskCount != null) _kv(c, 'Running tasks', '${s!.taskCount}'),
+          // Headroom on whichever task has the least. Small numbers here are
+          // what precede a stack overflow, which otherwise reads as a random
+          // reboot days later.
+          if (s?.tightestStackTask != null && s?.tightestStackFree != null)
+            _kv(c, 'Tightest stack', '${s!.tightestStackTask} · ${s.tightestStackFree} B',
+                valueColor: s.tightestStackFree! < 512 ? c.amber : null),
+          // Signal and drop count belong together. The first is a snapshot,
+          // the second is the history, and it is the pair that distinguishes
+          // "too far from the router" from "the router keeps restarting" --
+          // either one alone leaves you guessing.
+          if (s != null)
+            _kv(c, 'WiFi signal', '${s.rssi} dBm · ${s.signalQuality}',
+                valueColor: s.signalWeak ? c.amber : null),
+          if (s?.wifiDrops != null)
+            _kv(c, 'WiFi drops', '${s!.wifiDrops} since reboot',
+                valueColor: s.wifiDrops! >= 10 ? c.amber : null),
+          if (s?.rtcPresent == false)
+            _kv(c, 'RTC chip', 'Not detected', valueColor: c.amber),
+          if (s?.otaSlot != null)
+            _kv(c, 'Firmware slot',
+                s!.otaPendingVerify == true ? '${s.otaSlot} (on trial)' : s.otaSlot!),
           if (info?.cpuFreqMHz != null) _kv(c, 'CPU speed', '${info!.cpuFreqMHz} MHz'),
           if (info?.sketchSize != null && info?.freeSketchSpace != null)
             _kv(c, 'Firmware storage used',
@@ -956,12 +1024,15 @@ class _AutoRebootCardState extends State<_AutoRebootCard> {
               ],
             ),
             const SizedBox(height: 10),
-            Text('At $_hour:00 (device time)', style: TextStyle(fontSize: 12, color: c.muted)),
-            Slider(
+            Text('Hour (device time)', style: TextStyle(fontSize: 12, color: c.muted)),
+            NumberStepper(
               value: _hour.clamp(0, 23).toDouble(),
-              min: 0, max: 23, divisions: 23,
-              onChanged: (v) => setState(() => _hour = v.round()),
-              onChangeEnd: (v) => ctl.patchConfig({'autoRebootHour': v.round()}),
+              min: 0, max: 23,
+              format: (v) => '${v.round()}:00',
+              onChanged: (v) {
+                setState(() => _hour = v.round());
+                ctl.patchConfig({'autoRebootHour': v.round()});
+              },
             ),
           ],
         ],

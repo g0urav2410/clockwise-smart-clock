@@ -533,23 +533,24 @@ moving/still/presence, so a dimmed gate's threshold has no effect right now.
 
 Each gate has a motion threshold (moving targets) and a micro threshold
 (still / breathing), both **0–95 dB** — matches the sensor's own documented
-parameter range exactly (both the "Per-gate thresholds (advanced)" sliders and
-the live-tuning meter's scale). Presence-based auto-dim ("dim when empty") is
+parameter range exactly. Presence-based auto-dim ("dim when empty") is
 on the same screen. See the standalone
 [LD2402](https://github.com/g0urav2410/LD2402) library for the protocol.
 
-**Quirk, now fixed:** gate 15's micro/still threshold (the 16th and farthest
-gate, ~10.5m+) doesn't persist via the sensor's normal save command
-(confirmed bug in the LD2402's own firmware, v3.3.5) — reported to Hi-Link at
-https://ask.hlktech.net/questions/10010000000000503, who gave a workaround
-(set the value, read it back, set it again, then exit config mode without
-the normal save command) that's empirically verified to work across a real
-power cycle. Implemented as `LD2402::persistGate15MotionlessThresholdDb()`, used
-automatically whenever gate 15's micro threshold is saved — nothing special
-to do from the app; it just works like every other gate now. (Their
-explanation of *why* it works doesn't match the actual documented protocol,
-so treat the mechanism as an empirically-verified fix rather than a fully
-understood one.)
+**Gate 15 "quirk" — actually wasn't the sensor's bug at all.** Long believed
+to be a genuine LD2402 firmware bug (v3.3.5) reported to Hi-Link at
+https://ask.hlktech.net/questions/10010000000000503, with a workaround
+(set, read back, set again, exit config without the normal save command)
+that was empirically verified but never fully understood. Direct protocol
+testing later found the real cause: exiting config mode alone persists
+every parameter to the sensor's flash — the explicit save command
+(`0x00FD`) isn't needed for *any* gate, and the official Hi-Link config
+tool, captured live via a MITM serial relay, never sends it either. Our own
+driver's habit of sending it anyway was the actual bug; gate 15 wasn't
+special, it just happened to be the one gate someone had tried a
+workaround-without-save on and found it worked. The save command and the
+gate-15-specific workaround are both removed now — every gate, including
+15, just uses the normal set-then-exit-config path like everything else.
 
 **Per-gate tuning (Settings → Presence sensor)** — one card handles both
 viewing and adjusting:

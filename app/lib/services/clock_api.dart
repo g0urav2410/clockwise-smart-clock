@@ -288,6 +288,14 @@ class ClockInfo {
   final String? lastResetReason;
   final int? cpuFreqMHz, sketchSize, freeSketchSpace, flashChipSize;
 
+  /// True for the ESP32-C3 build (firmware_c3), false for the ESP8266 build
+  /// (firmware_pio). The two implement genuinely different hardware and
+  /// debug-command sets with no capability-flags API yet to ask directly
+  /// (deliberately deferred), so this is the cheap stand-in: cpuFreqMHz is a
+  /// hardware fact neither board can fake or the user rename away -- 160 only
+  /// on the C3, 80 only on the ESP8266.
+  bool get isC3 => cpuFreqMHz == 160;
+
   ClockInfo({
     required this.name,
     required this.fw,
@@ -354,6 +362,60 @@ class ClockStateData {
   /// warn/offer to resume rather than the display silently staying frozen.
   final bool? manualMode;
 
+  /// Board health the ESP8266 cannot report, so null on it -- and that is the
+  /// normal case, not a fault. [cpuTempC] needs an on-die sensor the ESP8266
+  /// does not have; [cpuPct] needs a scheduler to measure against, which is
+  /// why [loopHz] stood in for it there. The reverse also holds: the ESP32-C3
+  /// sends no [loopHz], because it has no single loop to rate.
+  ///
+  /// Every one of these is nullable on purpose. The app talks to both
+  /// firmwares, so "this board doesn't have that" has to be an ordinary
+  /// answer rather than something to guard against everywhere.
+  final double? cpuTempC;
+  final int? cpuPct;
+
+  /// Low-water mark since boot -- the worst case, not the current snapshot,
+  /// which is the number a slow leak actually shows up in.
+  final int? minFreeHeap;
+  final int? taskCount;
+
+  /// The task closest to overflowing its stack, and by how much. Undersized
+  /// stacks are the classic first mistake when moving from one loop to tasks,
+  /// and this is what predicts one before it corrupts something.
+  final String? tightestStackTask;
+  final int? tightestStackFree;
+
+  /// Which OTA slot booted, and whether the running image is still on trial.
+  final String? otaSlot;
+  final bool? otaPendingVerify;
+
+  /// How many times WiFi has dropped since boot. The clock has always sent
+  /// this and the app never read it, which is a shame: signal strength is a
+  /// snapshot and this is the history. A good [rssi] with a climbing drop
+  /// count is a clock on the edge of range, or a flaky router -- and that
+  /// pairing is exactly what tells the two apart.
+  final int? wifiDrops;
+
+  /// Whether the RTC chip itself answered. Distinct from [rtcOk], which asks
+  /// whether the reported time can be trusted at all -- a clock with no RTC
+  /// fitted keeps perfect time from the network and then loses it across a
+  /// power cut, which is worth surfacing without hiding the clock face.
+  /// Null on firmware that doesn't report it.
+  final bool? rtcPresent;
+
+  /// Plain-language reading of [rssi]. dBm is a number almost nobody can
+  /// interpret, and the thresholds are the same ones the clock's own setup
+  /// page uses to draw its signal bars, so the wording matches what you saw
+  /// when you first chose the network.
+  String get signalQuality {
+    if (rssi >= -55) return 'Excellent';
+    if (rssi >= -67) return 'Good';
+    if (rssi >= -78) return 'Fair';
+    return 'Weak';
+  }
+
+  bool get signalWeak => rssi < -78 && rssi != 0;
+
   ClockStateData({
     required this.brightness,
     required this.presence,
@@ -374,6 +436,16 @@ class ClockStateData {
     this.maxFreeBlock,
     this.loopHz,
     this.manualMode,
+    this.cpuTempC,
+    this.cpuPct,
+    this.minFreeHeap,
+    this.taskCount,
+    this.tightestStackTask,
+    this.tightestStackFree,
+    this.otaSlot,
+    this.otaPendingVerify,
+    this.wifiDrops,
+    this.rtcPresent,
   });
 
   factory ClockStateData.fromJson(Map<String, dynamic> j) => ClockStateData(
@@ -396,6 +468,20 @@ class ClockStateData {
     maxFreeBlock: (j['maxFreeBlock'] as num?)?.toInt(),
     loopHz: (j['loopHz'] as num?)?.toInt(),
     manualMode: j['manualMode'] as bool?,
+    // `as num?` rather than `as double?`/`as int?` throughout: a firmware that
+    // sends a whole number decodes it as int, and a hard cast to double would
+    // throw on it. Absent keys stay null, which is how a board that cannot
+    // report something says so.
+    cpuTempC: (j['cpuTempC'] as num?)?.toDouble(),
+    cpuPct: (j['cpuPct'] as num?)?.toInt(),
+    minFreeHeap: (j['minFreeHeap'] as num?)?.toInt(),
+    taskCount: (j['taskCount'] as num?)?.toInt(),
+    tightestStackTask: j['tightestStackTask'] as String?,
+    tightestStackFree: (j['tightestStackFree'] as num?)?.toInt(),
+    otaSlot: j['otaSlot'] as String?,
+    otaPendingVerify: j['otaPendingVerify'] as bool?,
+    wifiDrops: (j['disconnects'] as num?)?.toInt(),
+    rtcPresent: j['rtcPresent'] as bool?,
   );
 
   static const _days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday',
@@ -469,6 +555,13 @@ class ClockConfig {
   final bool autoReboot;
   final int autoRebootDays, autoRebootHour;
 
+  /// WiFi modem sleep. Nullable on purpose, unlike its neighbours: the
+  /// ESP8266 keeps its radio awake unconditionally and sends no such key, so
+  /// null means "this clock has no such setting" and the UI hides the control
+  /// rather than offering a switch that would silently do nothing. Defaulting
+  /// it to false would have shown an off switch that could never turn on.
+  final bool? wifiPowerSave;
+
   ClockConfig({
     required this.name,
     required this.mqttHost,
@@ -506,6 +599,7 @@ class ClockConfig {
     this.autoReboot = false,
     this.autoRebootDays = 7,
     this.autoRebootHour = 4,
+    this.wifiPowerSave,
   });
 
   factory ClockConfig.fromJson(Map<String, dynamic> j) => ClockConfig(
@@ -549,5 +643,8 @@ class ClockConfig {
     autoReboot: j['autoReboot'] == true,
     autoRebootDays: (j['autoRebootDays'] ?? 7) as int,
     autoRebootHour: (j['autoRebootHour'] ?? 4) as int,
+    // No `?? false`: absent must stay null so the UI can tell
+    // "this clock hasn't got that" from "it's switched off".
+    wifiPowerSave: j['wifiPowerSave'] as bool?,
   );
 }

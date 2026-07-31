@@ -5,38 +5,60 @@ import '../services/clock_api.dart';
 import '../services/clock_controller.dart';
 import '../theme/app_theme.dart';
 
+// This screen is shared between the ESP8266 build (firmware_pio) and the
+// ESP32-C3 build (firmware_c3), which implement genuinely different debug
+// command sets. See ClockInfo.isC3 for how they're told apart. Getting this
+// wrong once already shipped the ESP8266's entire command reference to C3
+// users, none of which exist on that firmware -- every command in it
+// returned "unknown command".
+bool _isC3(ClockController ctl) => ctl.info?.isC3 ?? false;
+
 /// Commands that put the physical display into manual/test mode (it stops
 /// showing the real time) or write the RTC directly -- these get a
 /// confirmation dialog before sending, since there's no way to see the
 /// clock's face right now to catch a mistake. Everything else (frequency,
 /// logo, notice timing, NTP sync, reads) is a normal reversible-by-re-sending
 /// setting change, same risk level as any other settings screen.
-bool _isRiskyCmd(String cmd) {
+///
+/// Same set on both boards -- the C3's debug command set has full parity
+/// with the ESP8266's now, syntax included, so nothing here needs to know
+/// which board it's talking to.
+///
+/// Matches whole commands, not just a leading character: an earlier version
+/// checked cmd[0] alone, which flagged "net" as risky (it starts with the
+/// same letter as the manual-step command 'n') even though it's a read-only
+/// WiFi status query that never touches the display -- the C3's word
+/// commands (help/heap/tasks/radar/net/version) don't exist on the ESP8266,
+/// where every command is a single character and this collision couldn't
+/// happen, so it went unnoticed until the C3 diagnostics were added.
+bool _isRiskyCmd(String cmd, bool isC3) {
   final c = cmd.trim();
   if (c.isEmpty) return false;
-  final first = c[0];
-  if (RegExp(r'^-?\d').hasMatch(c)) return true; // bare number -> manual pixel
-  return first == 'c' || first == 'x' || first == 'n' || first == 'p' || first == 'u';
+  if (RegExp(r'^-?\d+$').hasMatch(c)) return true;       // bare number -> manual pixel
+  if (c == 'c' || RegExp(r'^c\d').hasMatch(c)) return true;   // c, c3, c<chip>...
+  if (c == 'x' || c == 'n' || c == 'p') return true;
+  if (c == 'u' || c.startsWith('u ')) return true;
+  return false;
 }
 
 /// True for the subset of _isRiskyCmd that specifically enters manual/test
 /// display mode (as opposed to 'u', which is risky but doesn't need the
 /// auto-resume-on-exit safety net since it doesn't freeze the display).
-bool _entersManualMode(String cmd) {
+bool _entersManualMode(String cmd, bool isC3) {
   final c = cmd.trim();
   if (c.isEmpty) return false;
-  final first = c[0];
-  if (RegExp(r'^-?\d').hasMatch(c)) return true;
-  return first == 'c' || first == 'x' || first == 'n' || first == 'p';
+  if (RegExp(r'^-?\d+$').hasMatch(c)) return true;
+  if (c == 'c' || RegExp(r'^c\d').hasMatch(c)) return true;
+  return c == 'x' || c == 'n' || c == 'p';
 }
 
-// Split by whether the firmware actually writes the effect to flash or the
-// RTC's battery-backed registers (survives a reboot/power cycle), vs living
-// only in RAM for the current boot. Matches firmware/src/main.cpp's
-// runDebugCmd() exactly -- g/a/f call saveConfig(), w/u write the RTC
-// directly; everything else is session-only.
+// ESP8266 (firmware_pio/src/main.cpp's runDebugCmd()) -- split by whether the
+// firmware actually writes the effect to flash or the RTC's battery-backed
+// registers (survives a reboot/power cycle), vs living only in RAM for the
+// current boot. g/a/f call saveConfig(), w/u write the RTC directly;
+// everything else is session-only.
 // (syntax, description, example to fill in and tap Send).
-const _persistentCommands = [
+const _esp8266PersistentCommands = [
   ('a <on> <off>', 'WiFi-down notice timing, seconds', 'a 3 3'),
   ('f <hz>', 'Set OE PWM frequency (100-40000)', 'f3000'),
   ('g', 'Toggle logo LED', 'g'),
@@ -44,11 +66,41 @@ const _persistentCommands = [
   ('u <yr> <mo> <dd> <h24> <mn> <s>', 'Set RTC to an exact time', 'u 2026 7 24 16 30 0'),
 ];
 
-const _temporaryCommands = [
+const _esp8266TemporaryCommands = [
   ('s', 'NTP sync now', 's'),
   ('t', 'Read current RTC time', 't'),
   ('v', 'Read raw RTC registers', 'v'),
   ('l', 'Toggle tick log (this session only)', 'l'),
+  ('r', 'Resume normal display (undoes manual mode)', 'r'),
+  ('<number>', 'Light one output (manual mode)', '42'),
+  ('n / p', 'Step manual output forward/back', 'n'),
+  ('c <chip 0-6>', 'Light one chip (manual mode)', 'c3'),
+  ('x', 'Clear manual display', 'x'),
+  ('+ / -', 'Nudge brightness (not saved -- resets on reboot)', '+'),
+];
+
+// ESP32-C3 (firmware_c3/components/http/http.cpp's h_debugcmd_post()) --
+// full parity with the ESP8266's command set, split the same way: g/a/f/w/u
+// write to flash or the RTC, everything else is read-only or session-only.
+const _c3PersistentCommands = [
+  ('g', 'Toggle logo LED', 'g'),
+  ('a <on> <off>', 'WiFi-down notice timing, seconds', 'a 3 3'),
+  ('f <hz>', 'Set OE PWM frequency (100-40000)', 'f3000'),
+  ('w', 'Set RTC to a known value', 'w'),
+  ('u <yr> <mo> <dd> <h24> <mn> <s>', 'Set RTC to an exact time', 'u 2026 7 24 16 30 0'),
+];
+
+const _c3TemporaryCommands = [
+  ('help', 'List available commands', 'help'),
+  ('heap', 'Free / largest-block / minimum-ever heap', 'heap'),
+  ('tasks', 'Number of FreeRTOS tasks running', 'tasks'),
+  ('radar', 'Radar connection/presence/distance snapshot', 'radar'),
+  ('net', 'WiFi connection/IP/RSSI snapshot', 'net'),
+  ('version', 'Running firmware version', 'version'),
+  ('s', 'NTP sync now', 's'),
+  ('t', 'Read current RTC time', 't'),
+  ('v', 'Read raw RTC registers', 'v'),
+  ('l', 'Toggle verbose logging (this session only)', 'l'),
   ('r', 'Resume normal display (undoes manual mode)', 'r'),
   ('<number>', 'Light one output (manual mode)', '42'),
   ('n / p', 'Step manual output forward/back', 'n'),
@@ -150,9 +202,10 @@ class _DeviceLogScreenState extends State<DeviceLogScreen> {
   Future<void> _send([String? explicitCmd]) async {
     final cmd = (explicitCmd ?? _cmdCtl.text).trim();
     if (cmd.isEmpty || _sending) return;
+    final isC3 = _isC3(context.read<ClockController>());
 
-    if (_isRiskyCmd(cmd)) {
-      final ok = await _confirmRisky(cmd);
+    if (_isRiskyCmd(cmd, isC3)) {
+      final ok = await _confirmRisky(cmd, isC3);
       if (ok != true || !mounted) return;
     }
 
@@ -161,7 +214,7 @@ class _DeviceLogScreenState extends State<DeviceLogScreen> {
     setState(() => _sending = true);
     try {
       final result = await api.sendDebugCmd(cmd);
-      if (_entersManualMode(cmd) && cmd != 'r') _weEnteredManualMode = true;
+      if (_entersManualMode(cmd, isC3) && cmd != 'r') _weEnteredManualMode = true;
       if (cmd.trim() == 'r') _weEnteredManualMode = false;
       _cmdCtl.clear();
       if (mounted) {
@@ -178,8 +231,8 @@ class _DeviceLogScreenState extends State<DeviceLogScreen> {
     }
   }
 
-  Future<bool?> _confirmRisky(String cmd) {
-    final entersManual = _entersManualMode(cmd);
+  Future<bool?> _confirmRisky(String cmd, bool isC3) {
+    final entersManual = _entersManualMode(cmd, isC3);
     return showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -224,7 +277,7 @@ class _DeviceLogScreenState extends State<DeviceLogScreen> {
           IconButton(
             icon: const Icon(Icons.list_alt, size: 20),
             tooltip: 'Command reference',
-            onPressed: () => _showReference(context, c),
+            onPressed: () => _showReference(context, c, _isC3(ctl)),
           ),
           IconButton(
             icon: Icon(_autoRefresh ? Icons.pause : Icons.play_arrow, size: 20),
@@ -312,7 +365,9 @@ class _DeviceLogScreenState extends State<DeviceLogScreen> {
                     controller: _cmdCtl,
                     style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
                     decoration: InputDecoration(
-                      hintText: 'command, e.g. s, t, f3000, u 2026 7 24 16 30 0',
+                      hintText: _isC3(ctl)
+                          ? 'command, e.g. heap, radar, 42'
+                          : 'command, e.g. s, t, f3000, u 2026 7 24 16 30 0',
                       hintStyle: TextStyle(fontSize: 11, color: c.muted),
                       isDense: true,
                       border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
@@ -336,7 +391,7 @@ class _DeviceLogScreenState extends State<DeviceLogScreen> {
     );
   }
 
-  void _showReference(BuildContext context, ClockColors c) {
+  void _showReference(BuildContext context, ClockColors c, bool isC3) {
     showModalBottomSheet(
       context: context,
       // Default bottom sheets cap around half the screen height, which fought
@@ -353,10 +408,12 @@ class _DeviceLogScreenState extends State<DeviceLogScreen> {
             children: [
               Text('Commands', style: TextStyle(fontSize: 15, color: c.title, fontWeight: FontWeight.w600)),
               const SizedBox(height: 4),
-              Text('Same set the physical USB console takes. Ones marked with '
-                  '⚠ change what the display shows or write the RTC, and ask '
-                  'for confirmation before sending.',
-                  style: TextStyle(fontSize: 11, color: c.muted)),
+              Text(
+                'Same set the physical USB console takes. Ones marked with '
+                '⚠ change what the display shows or write the RTC, and ask '
+                'for confirmation before sending.',
+                style: TextStyle(fontSize: 11, color: c.muted),
+              ),
               const SizedBox(height: 10),
               ConstrainedBox(
                 constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.75),
@@ -367,12 +424,14 @@ class _DeviceLogScreenState extends State<DeviceLogScreen> {
                       Text('Persists (survives a reboot)',
                           style: TextStyle(fontSize: 12, color: c.accent, fontWeight: FontWeight.w600)),
                       const SizedBox(height: 4),
-                      for (final (cmd, desc, ex) in _persistentCommands) _cmdRow(ctx, c, cmd, desc, ex),
+                      for (final (cmd, desc, ex) in isC3 ? _c3PersistentCommands : _esp8266PersistentCommands)
+                        _cmdRow(ctx, c, cmd, desc, ex, isC3),
                       const SizedBox(height: 14),
                       Text('Temporary (this session/boot only)',
                           style: TextStyle(fontSize: 12, color: c.muted, fontWeight: FontWeight.w600)),
                       const SizedBox(height: 4),
-                      for (final (cmd, desc, ex) in _temporaryCommands) _cmdRow(ctx, c, cmd, desc, ex),
+                      for (final (cmd, desc, ex) in isC3 ? _c3TemporaryCommands : _esp8266TemporaryCommands)
+                        _cmdRow(ctx, c, cmd, desc, ex, isC3),
                     ],
                   ),
                 ),
@@ -386,7 +445,7 @@ class _DeviceLogScreenState extends State<DeviceLogScreen> {
 
   // Tapping fills the example into the input and closes the sheet, rather
   // than making you memorize/retype the syntax from the reference by hand.
-  Widget _cmdRow(BuildContext sheetCtx, ClockColors c, String cmd, String desc, String example) => InkWell(
+  Widget _cmdRow(BuildContext sheetCtx, ClockColors c, String cmd, String desc, String example, bool isC3) => InkWell(
         onTap: () {
           _cmdCtl.text = example;
           _cmdCtl.selection = TextSelection.collapsed(offset: example.length);
@@ -398,7 +457,7 @@ class _DeviceLogScreenState extends State<DeviceLogScreen> {
             SizedBox(
               width: 130,
               child: Text(
-                (_isRiskyCmd(cmd.split(' ').first) ? '⚠ ' : '') + cmd,
+                (_isRiskyCmd(cmd.split(' ').first, isC3) ? '⚠ ' : '') + cmd,
                 style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
               ),
             ),

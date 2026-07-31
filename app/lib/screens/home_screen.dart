@@ -8,6 +8,49 @@ import '../widgets/location_sheet.dart';
 import '../widgets/seven_segment_clock.dart';
 import 'add_device_screen.dart';
 
+// Switch clocks without going through Settings. Deliberately a sheet rather
+// than a page: switching is a glance-and-tap, and pushing a whole screen for
+// it means two navigations to do one thing.
+Future<void> _pickDevice(BuildContext context, ClockController ctl) async {
+  final c = Theme.of(context).extension<ClockColors>()!;
+  await showModalBottomSheet<void>(
+    context: context,
+    builder: (sheetCtx) => SafeArea(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(18, 16, 18, 6),
+            child: Row(children: [
+              Text('Switch clock',
+                  style: TextStyle(fontSize: 14, color: c.title)),
+            ]),
+          ),
+          for (final d in ctl.devices)
+            ListTile(
+              leading: Icon(
+                d.chipId == ctl.current?.chipId
+                    ? Icons.radio_button_checked
+                    : Icons.radio_button_unchecked,
+                color: d.chipId == ctl.current?.chipId ? c.accent : c.muted,
+              ),
+              title: Text(d.name, style: TextStyle(color: c.title)),
+              // The address, because two clocks can easily share a name --
+              // "Clockwise" is the default on both -- and this is the only
+              // thing that reliably tells them apart at a glance.
+              subtitle: Text(d.host,
+                  style: TextStyle(fontSize: 11, color: c.muted)),
+              onTap: () {
+                Navigator.of(sheetCtx).pop();
+                if (d.chipId != ctl.current?.chipId) ctl.selectDevice(d.chipId);
+              },
+            ),
+        ],
+      ),
+    ),
+  );
+}
+
 class HomeScreen extends StatelessWidget {
   const HomeScreen({super.key});
 
@@ -26,24 +69,44 @@ class HomeScreen extends StatelessWidget {
         children: [
           const ConnectionBanner(),
           const LocationWarningBanner(),
+          // Tapping the clock's own name switches clocks. The name is already
+          // the thing identifying which clock you are looking at, so it is the
+          // obvious thing to press to change it -- and it costs no space, which
+          // a separate control on a screen this dense would.
+          //
+          // The affordance only appears with more than one clock added. A
+          // switcher offering a single choice is a control that does nothing.
           GlassCard(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(children: [
-                  Expanded(
-                    child: Text(ctl.current!.name,
-                        style: TextStyle(
-                            fontSize: 17,
-                            fontWeight: FontWeight.w500,
-                            color: c.title)),
-                  ),
-                  OnlinePill(online: ctl.isConnected),
-                ]),
-                const SizedBox(height: 3),
-                Text(ctl.current!.host,
-                    style: TextStyle(fontSize: 11, color: c.muted)),
-              ],
+            child: InkWell(
+              onTap: ctl.devices.length > 1 ? () => _pickDevice(context, ctl) : null,
+              borderRadius: BorderRadius.circular(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(children: [
+                    Expanded(
+                      child: Row(children: [
+                        Flexible(
+                          child: Text(ctl.current!.name,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                  fontSize: 17,
+                                  fontWeight: FontWeight.w500,
+                                  color: c.title)),
+                        ),
+                        if (ctl.devices.length > 1) ...[
+                          const SizedBox(width: 6),
+                          Icon(Icons.unfold_more, size: 18, color: c.muted),
+                        ],
+                      ]),
+                    ),
+                    OnlinePill(online: ctl.isConnected),
+                  ]),
+                  const SizedBox(height: 3),
+                  Text(ctl.current!.host,
+                      style: TextStyle(fontSize: 11, color: c.muted)),
+                ],
+              ),
             ),
           ),
           const _ClockTimeCard(),
@@ -81,9 +144,14 @@ class HomeScreen extends StatelessWidget {
                   label: 'PRESENCE',
                   valueColor: ctl.state?.presence == true ? c.presence : null,
                 ),
+                // The word, not the number. A chip this size has room for one
+                // thing, and "Good" is readable at a glance in a way that
+                // "-43 dBm" is not -- the dBm figure is still on the device
+                // health card for when the actual value matters.
                 StatChip(
-                  value: ctl.state == null ? '—' : '${ctl.state!.rssi} dBm',
+                  value: ctl.state == null ? '—' : ctl.state!.signalQuality,
                   label: 'WIFI SIGNAL',
+                  valueColor: ctl.state?.signalWeak == true ? c.amber : null,
                 ),
                 StatChip(
                   value: ctl.state == null ? '—' : _uptime(ctl.state!.uptimeMinutes),

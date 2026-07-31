@@ -6,6 +6,7 @@ import '../services/clock_api.dart';
 import '../services/clock_controller.dart';
 import '../theme/app_theme.dart';
 import '../widgets/clock_card.dart';
+import '../widgets/number_stepper.dart';
 import 'home_screen.dart' show showToast;
 
 /// The LD2402 splits range into fixed ~0.7m "gates". Gate 0 is nearest; each
@@ -40,12 +41,25 @@ class SensorScreen extends StatefulWidget {
 class _SensorScreenState extends State<SensorScreen> {
   Timer? _poll;
   SensorState? _live;
+  // Every other card on this screen surfaces its errors; this poll used to
+  // swallow all of them silently, which meant "the Live card just never
+  // shows anything" had no diagnosable cause anywhere in the UI.
+  String? _liveError;
+  int _liveFailures = 0;
   SensorConfig? _cfg;
   bool _cfgLoading = false;
   String? _cfgError;
   // Distinct from _cfgError: the clock answered 409 "sensor busy", so this is
   // a wait, not a failure. Drives a calm message and a retry loop.
   bool _cfgBusy = false;
+  // Distinct from both: the live-state poll already knows the sensor isn't
+  // wired at all, so a config-mode 409 here isn't "busy, try again shortly"
+  // -- it's just going to keep timing out. Without this, _cfgBusy's 2s retry
+  // loop kept firing anyway, which flipped _LiveCard between "Not detected"
+  // and "Busy — sensor paused" every couple of seconds with nothing plugged
+  // in. One calm state instead, that clears itself the moment _live reports
+  // connected again.
+  bool _cfgNotConnected = false;
   // Paused while calibration/auto-gain is running -- both hold the sensor's
   // UART for many seconds, and the ESP8266 web server only handles one
   // request at a time, so once-a-second polling underneath a 20s+ blocking
@@ -110,9 +124,19 @@ class _SensorScreenState extends State<SensorScreen> {
     if (api == null) return;
     try {
       final s = await api.sensorState();
-      if (mounted) setState(() => _live = s);
-    } catch (_) {
-      // transient -- keep showing the last good reading
+      final wasConnected = _live?.connected ?? true;
+      _liveFailures = 0;
+      if (mounted) setState(() { _live = s; _liveError = null; });
+      // Sensor just came online -- the settings read we gave up on earlier
+      // is worth retrying now instead of waiting for a manual Retry tap.
+      if (s.connected && !wasConnected && _cfgNotConnected) _loadConfig();
+    } catch (e) {
+      // Every other card on this screen surfaces its errors -- this one used
+      // to swallow them, silently. Only actually show it once a few in a row
+      // have failed, so one dropped packet on a 300ms poll doesn't flash a
+      // banner; a genuinely broken poll will keep failing regardless.
+      _liveFailures++;
+      if (_liveFailures >= 3 && mounted) setState(() => _liveError = '$e');
     }
   }
 
@@ -123,18 +147,28 @@ class _SensorScreenState extends State<SensorScreen> {
   Future<void> _loadConfig({bool quiet = false}) async {
     final api = _api(context);
     if (api == null) return;
-    if (!quiet) setState(() { _cfgLoading = true; _cfgError = null; _cfgBusy = false; });
+    if (!quiet) {
+      setState(() { _cfgLoading = true; _cfgError = null; _cfgBusy = false; _cfgNotConnected = false; });
+    }
     try {
       final c = await api.sensorConfig();
-      if (mounted) setState(() { _cfg = c; _cfgLoading = false; _cfgBusy = false; });
+      if (mounted) setState(() { _cfg = c; _cfgLoading = false; _cfgBusy = false; _cfgNotConnected = false; });
     } on ClockBusyException {
-      // Not a failure: the clock is mid-exchange with the sensor, which a
-      // calibration run holds for up to two minutes. Say so plainly and keep
-      // trying, rather than showing a red error for something that will fix
-      // itself. Reopening this screen mid-calibration used to land here and
-      // report "could not load sensor settings", which read as the sensor
-      // having gone missing.
       if (!mounted) return;
+      // The live-state poll already knows there's no sensor wired -- this
+      // 409 is just that same fact surfacing from a different endpoint, not
+      // a transient "mid-exchange, try again" state. Don't feed the retry
+      // loop; _pollLive() will kick a fresh load once it sees connected again.
+      if (_live?.connected == false) {
+        setState(() { _cfgNotConnected = true; _cfgBusy = false; _cfgLoading = false; _cfgError = null; });
+        return;
+      }
+      // Genuinely mid-exchange: the clock is talking to the sensor for a
+      // calibration run (holds it for up to two minutes). Say so plainly and
+      // keep trying, rather than showing a red error for something that will
+      // fix itself. Reopening this screen mid-calibration used to land here
+      // and report "could not load sensor settings", which read as the
+      // sensor having gone missing.
       setState(() { _cfgBusy = true; _cfgLoading = false; _cfgError = null; });
       await Future.delayed(const Duration(seconds: 2));
       if (mounted && _cfgBusy) _loadConfig(quiet: true);
@@ -160,13 +194,17 @@ class _SensorScreenState extends State<SensorScreen> {
       body: ListView(
         padding: const EdgeInsets.all(14),
         children: [
+          _SectionHeader('Live'),
           _LiveCard(
             live: _live,
+            error: _liveError,
             busy: _sensorBusy || _cfgBusy,
             pollMs: _pollMs,
             onPollMs: _setPollRate,
           ),
+          _SectionHeader('Behavior'),
           _DimOverlayCard(dimActive: ctl.state?.presenceDimActive, ctl: ctl),
+          _SectionHeader('Range & timing'),
           if (_cfgLoading)
             const GlassCard(
               child: Padding(
@@ -185,6 +223,19 @@ class _SensorScreenState extends State<SensorScreen> {
                 Expanded(
                   child: Text(
                     'Sensor busy — settings will load when it\'s free.',
+                    style: TextStyle(fontSize: 12, color: c.muted),
+                  ),
+                ),
+              ]),
+            )
+          else if (_cfgNotConnected)
+            GlassCard(
+              child: Row(children: [
+                Icon(Icons.sensors_off, size: 16, color: c.muted),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    'Sensor not connected — settings will load once it\'s wired up.',
                     style: TextStyle(fontSize: 12, color: c.muted),
                   ),
                 ),
@@ -210,6 +261,7 @@ class _SensorScreenState extends State<SensorScreen> {
               apiOf: () => _api(context),
               busy: _sensorBusy,
             ),
+          _SectionHeader('Calibration'),
           // Deliberately NOT gated on _cfg, unlike the cards around it. This
           // card needs nothing from the settings read, and it owns the
           // "resume a calibration already in progress" check -- which only
@@ -221,6 +273,7 @@ class _SensorScreenState extends State<SensorScreen> {
             apiOf: () => _api(context),
             onBusyChanged: (busy) => setState(() => _sensorBusy = busy),
           ),
+          _SectionHeader('Per-gate tuning'),
           if (_cfg != null)
             _GateTuningCard(
               apiOf: () => _api(context),
@@ -230,8 +283,32 @@ class _SensorScreenState extends State<SensorScreen> {
               maxDistanceM: _cfg!.maxDistanceM,
               busy: _sensorBusy,
             ),
-          _SerialDebugCard(ctl: ctl),
+          if (ctl.info?.isC3 != true) ...[
+            _SectionHeader('Diagnostics'),
+            _SerialDebugCard(ctl: ctl),
+          ],
         ],
+      ),
+    );
+  }
+}
+
+class _SectionHeader extends StatelessWidget {
+  final String title;
+  const _SectionHeader(this.title);
+  @override
+  Widget build(BuildContext context) {
+    final c = Theme.of(context).extension<ClockColors>()!;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(4, 10, 4, 6),
+      child: Text(
+        title.toUpperCase(),
+        style: TextStyle(
+          fontSize: 11,
+          fontWeight: FontWeight.w600,
+          letterSpacing: 0.8,
+          color: c.muted,
+        ),
       ),
     );
   }
@@ -239,6 +316,7 @@ class _SensorScreenState extends State<SensorScreen> {
 
 class _LiveCard extends StatelessWidget {
   final SensorState? live;
+  final String? error;
   // The sensor stops its normal stream while it's in config mode, so
   // connected() reads false for the whole of a calibration run even though it
   // is very much alive and talking. Reporting "Not detected" there looked like
@@ -246,7 +324,7 @@ class _LiveCard extends StatelessWidget {
   final bool busy;
   final int pollMs;
   final ValueChanged<int> onPollMs;
-  const _LiveCard({required this.live, this.busy = false,
+  const _LiveCard({required this.live, this.error, this.busy = false,
       required this.pollMs, required this.onPollMs});
 
   @override
@@ -269,7 +347,25 @@ class _LiveCard extends StatelessWidget {
                 style: TextStyle(fontSize: 11, color: c.muted)),
           ]),
           const SizedBox(height: 10),
-          if (l == null)
+          if (l == null && error != null)
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: Colors.red.withValues(alpha: 0.08),
+                border: Border.all(color: Colors.red.withValues(alpha: 0.3)),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Row(children: [
+                Icon(Icons.error_outline, size: 16, color: Colors.red.shade400),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text('Not reaching the clock: $error',
+                      style: TextStyle(fontSize: 11.5, color: Colors.red.shade400)),
+                ),
+              ]),
+            )
+          else if (l == null)
             Text('Waiting for a reading…', style: TextStyle(color: c.muted))
           else ...[
             // Both pills are always present, and the second is greyed rather
@@ -407,20 +503,27 @@ class _DimOverlayCardState extends State<_DimOverlayCard> {
                 child: Text('Currently dimmed — room has been empty a while',
                     style: TextStyle(fontSize: 11.5, color: c.accent)),
               ),
-            Text('Away brightness: $_away%', style: TextStyle(fontSize: 12, color: c.muted)),
-            Slider(
+            Text('Away brightness', style: TextStyle(fontSize: 12, color: c.muted)),
+            NumberStepper(
               value: _away.clamp(0, 100).toDouble(),
-              min: 0, max: 100, divisions: 100,
-              onChanged: (v) => setState(() => _away = v.round()),
-              onChangeEnd: (v) => widget.ctl.patchConfig({'presenceAway': v.round()}),
+              min: 0, max: 100,
+              format: (v) => '${v.round()}%',
+              onChanged: (v) {
+                setState(() => _away = v.round());
+                widget.ctl.patchConfig({'presenceAway': v.round()});
+              },
             ),
-            Text('After $_timeout min with no one detected',
+            const SizedBox(height: 10),
+            Text('Minutes with no one detected before dimming',
                 style: TextStyle(fontSize: 12, color: c.muted)),
-            Slider(
+            NumberStepper(
               value: _timeout.clamp(1, 60).toDouble(),
-              min: 1, max: 60, divisions: 59,
-              onChanged: (v) => setState(() => _timeout = v.round()),
-              onChangeEnd: (v) => widget.ctl.patchConfig({'presenceTimeout': v.round()}),
+              min: 1, max: 60,
+              format: (v) => '${v.round()} min',
+              onChanged: (v) {
+                setState(() => _timeout = v.round());
+                widget.ctl.patchConfig({'presenceTimeout': v.round()});
+              },
             ),
           ],
         ],
@@ -447,11 +550,20 @@ class _ConfigCardState extends State<_ConfigCard> {
   late double _maxDist = widget.cfg.maxDistanceM;
   late int _delay = widget.cfg.disappearDelaySec;
   bool _busy = false;
-  bool _expanded = false;
-  late List<double> _triggerTh = List.of(widget.cfg.triggerThresholdDb);
-  late List<double> _motionlessTh = List.of(widget.cfg.motionlessThresholdDb);
 
-  Future<void> _apply({bool save = false}) async {
+  // The sensor persists every config-mode write to its own flash the moment
+  // config mode is exited -- there is no such thing as a live-only, unsaved
+  // write (confirmed by direct protocol testing: values survive a power
+  // cycle even when the module's own explicit "save" command is never sent).
+  // So there's only one real action here, not two.
+  //
+  // Deliberately does NOT touch triggerThresholdDb/motionlessThresholdDb --
+  // per-gate thresholds live exclusively in the "Per-gate tuning" card below,
+  // which has the live signal graph and per-gate dirty tracking this card
+  // never had. Having two places to edit the same 32 numbers, each with its
+  // own idea of what changed, was the actual bug: whichever card saved last
+  // silently overwrote whatever the other had pending.
+  Future<void> _apply() async {
     final api = widget.apiOf();
     if (api == null) return;
     setState(() => _busy = true);
@@ -459,13 +571,11 @@ class _ConfigCardState extends State<_ConfigCard> {
       final r = await api.setSensorConfig({
         'maxDistanceM': _maxDist,
         'disappearDelaySec': _delay,
-        if (_triggerTh.length == 16) 'triggerThresholdDb': _triggerTh,
-        if (_motionlessTh.length == 16) 'motionlessThresholdDb': _motionlessTh,
-      }, save: save);
+      }, save: true);
       if (!r.ok) {
         if (mounted) showToast(context, 'Sensor rejected the write');
-      } else if (save && !r.saved) {
-        if (mounted) showToast(context, 'Applied live, but save to sensor flash failed');
+      } else if (mounted) {
+        showToast(context, 'Saved to sensor');
       }
       widget.onSaved();
     } catch (e) {
@@ -488,19 +598,20 @@ class _ConfigCardState extends State<_ConfigCard> {
             Text('Firmware ${widget.cfg.firmware}${widget.cfg.serial != null ? ' · SN ${widget.cfg.serial}' : ''}',
                 style: TextStyle(fontSize: 11, color: c.muted)),
           ],
-          const SizedBox(height: 10),
-          Text('Max distance: ${_maxDist.toStringAsFixed(1)} m',
-              style: TextStyle(fontSize: 12, color: c.muted)),
-          Slider(
+          const SizedBox(height: 12),
+          Text('Max distance', style: TextStyle(fontSize: 12, color: c.muted)),
+          NumberStepper(
             value: _maxDist.clamp(0.7, 10.0),
-            min: 0.7, max: 10.0, divisions: 93,
-            onChanged: (v) => setState(() => _maxDist = v),
+            min: 0.7, max: 10.0, step: 0.1,
+            format: (v) => '${v.toStringAsFixed(1)} m',
+            onChanged: (v) => setState(() => _maxDist = double.parse(v.toStringAsFixed(1))),
           ),
-          Text('Disappearance delay: ${_delay}s',
-              style: TextStyle(fontSize: 12, color: c.muted)),
-          Slider(
+          const SizedBox(height: 10),
+          Text('Disappearance delay', style: TextStyle(fontSize: 12, color: c.muted)),
+          NumberStepper(
             value: _delay.clamp(0, 120).toDouble(),
-            min: 0, max: 120, divisions: 120,
+            min: 0, max: 120,
+            format: (v) => '${v.round()}s',
             onChanged: (v) => setState(() => _delay = v.round()),
           ),
           if (widget.cfg.powerInterference == 2)
@@ -509,76 +620,31 @@ class _ConfigCardState extends State<_ConfigCard> {
               child: Text('⚠ Power interference detected on the sensor',
                   style: TextStyle(fontSize: 11, color: Colors.orange.shade400)),
             ),
-          if (_triggerTh.length == 16 && _motionlessTh.length == 16) ...[
-            const SizedBox(height: 4),
-            InkWell(
-              onTap: () => setState(() => _expanded = !_expanded),
-              child: Row(children: [
-                Text('Per-gate thresholds (advanced)',
-                    style: TextStyle(fontSize: 12, color: c.accent)),
-                Icon(_expanded ? Icons.expand_less : Icons.expand_more, size: 18, color: c.accent),
-              ]),
-            ),
-            if (_expanded)
-              for (int i = 0; i < 16; i++)
-                Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 2),
-                  child: Row(children: [
-                    SizedBox(width: 18, child: Text('$i', style: TextStyle(fontSize: 10, color: c.muted))),
-                    Expanded(
-                      child: _thresholdSlider('trigger', _triggerTh[i], c,
-                          (v) => setState(() => _triggerTh[i] = v)),
-                    ),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: _thresholdSlider('motionless', _motionlessTh[i], c,
-                          (v) => setState(() => _motionlessTh[i] = v)),
-                    ),
-                  ]),
-                ),
-          ],
-          const SizedBox(height: 12),
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Text('Per-gate thresholds are in "Per-gate tuning" below.',
+                style: TextStyle(fontSize: 10.5, color: c.muted)),
+          ),
+          const SizedBox(height: 14),
           if (widget.busy)
             Padding(
               padding: const EdgeInsets.only(bottom: 8),
               child: Text('Calibration/auto-gain running elsewhere on this screen — wait for it to finish first.',
                   style: TextStyle(fontSize: 11, color: c.muted)),
             ),
-          Row(children: [
-            Expanded(
-              child: OutlinedButton(
-                onPressed: (_busy || widget.busy) ? null : () => _apply(save: false),
-                child: const Text('Apply'),
-              ),
+          SizedBox(
+            width: double.infinity,
+            child: FilledButton(
+              onPressed: (_busy || widget.busy) ? null : _apply,
+              child: Text(_busy ? 'Saving…' : 'Save to sensor'),
             ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: FilledButton(
-                onPressed: (_busy || widget.busy) ? null : () => _apply(save: true),
-                child: Text(_busy ? 'Working…' : 'Save to sensor'),
-              ),
-            ),
-          ]),
+          ),
           const SizedBox(height: 4),
-          Text('Apply tries it now. Save to sensor writes it to the sensor\'s '
-              'own flash so it survives a power cycle.',
+          Text('Writes to the sensor\'s own flash, survives a power cycle.',
               style: TextStyle(fontSize: 10.5, color: c.muted)),
         ],
       ),
     );
-  }
-
-  Widget _thresholdSlider(String label, double value, ClockColors c, ValueChanged<double> onChanged) {
-    return Row(children: [
-      SizedBox(width: 38, child: Text(label, style: TextStyle(fontSize: 10, color: c.muted))),
-      Expanded(
-        child: Slider(
-          value: value.clamp(0.0, 95.0),
-          min: 0, max: 95,
-          onChanged: onChanged,
-        ),
-      ),
-    ]);
   }
 }
 
@@ -746,6 +812,13 @@ class _SerialDebugCard extends StatelessWidget {
     final c = Theme.of(context).extension<ClockColors>()!;
     final cfg = ctl.config;
     if (cfg == null) return const SizedBox.shrink();
+    // The C3 build has no shared-UART conflict to toggle: the USB console
+    // runs over native USB and the sensor has its own dedicated UART0 (see
+    // HARDWARE.md), unlike the ESP8266 where the two fought over its one
+    // hardware UART. serialDebug is hardcoded false and read/acted on
+    // nowhere in firmware_c3 -- this toggle would describe a problem this
+    // board doesn't have, so it's hidden rather than shown doing nothing.
+    if (ctl.info?.isC3 == true) return const SizedBox.shrink();
     final on = cfg.serialDebug;
     return GlassCard(
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -831,19 +904,27 @@ class _GateTuningCardState extends State<_GateTuningCard> {
       _trigger[i] != _savedTrigger[i] || _motionless[i] != _savedMotionless[i];
   bool get _anyDirty => List.generate(_trigger.length, (i) => i).any(_gateDirty);
 
-  // One button now does both: turns Full data on (if it isn't already -- no
-  // point loading thresholds you can't watch live) and loads them. Used to be
-  // two separate steps (a toggle elsewhere, then this button); merging them
-  // means there's nothing to forget or get confused about the order of.
+  // One button now does both: turns Full data on and loads thresholds. Used
+  // to be two separate steps (a toggle elsewhere, then this button); merging
+  // them means there's nothing to forget or get confused about the order of.
+  //
+  // Always sends the engineering-mode write, rather than checking
+  // widget.engineering first and skipping it if that already says true.
+  // Engineering mode lives entirely in the sensor's live parser state, not
+  // its persisted config -- it silently resets to off on every sensor/clock
+  // reboot (including an OTA flash), while widget.engineering is just the
+  // app's last-read cache of it. Skipping the write whenever that cache
+  // happened to still say "on" meant a reboot since the last read left this
+  // button doing nothing louder than a threshold reload -- the live energy
+  // bars just silently never appeared. The write is idempotent when already
+  // on, so sending it unconditionally costs nothing.
   Future<void> _loadAndStream() async {
     final api = widget.apiOf();
     if (api == null) return;
     setState(() { _loading = true; _error = null; });
     try {
-      if (!widget.engineering) {
-        await api.setSensorConfig({'engineering': true});
-        widget.onEngineeringChanged();
-      }
+      await api.setSensorConfig({'engineering': true});
+      widget.onEngineeringChanged();
       final t = await api.sensorThresholds();
       setState(() {
         // null (a gate that didn't read) falls back to a sane mid value so the
@@ -901,7 +982,23 @@ class _GateTuningCardState extends State<_GateTuningCard> {
           if (!loaded) ...[
             const SizedBox(height: 12),
             if (_error != null) ...[
-              Text(_error!, style: TextStyle(fontSize: 11, color: Colors.red)),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: Colors.red.withValues(alpha: 0.08),
+                  border: Border.all(color: Colors.red.withValues(alpha: 0.3)),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Row(children: [
+                  Icon(Icons.error_outline, size: 16, color: Colors.red.shade400),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text('Could not load thresholds: $_error',
+                        style: TextStyle(fontSize: 11.5, color: Colors.red.shade400)),
+                  ),
+                ]),
+              ),
               const SizedBox(height: 8),
             ],
             FilledButton.icon(

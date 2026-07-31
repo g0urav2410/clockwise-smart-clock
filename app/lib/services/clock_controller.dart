@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'clock_api.dart';
 import 'device_store.dart';
+import 'discovery_service.dart';
 import 'phone_location.dart';
 
 enum ConnStatus { idle, searching, connected, unreachable, unauthorized }
@@ -286,7 +287,34 @@ class ClockController extends ChangeNotifier {
           status == ConnStatus.connected) {
         status = ConnStatus.unreachable;
         notifyListeners();
+        _tryRediscover();   // fire-and-forget -- DHCP likely reassigned the IP
       }
+    }
+  }
+
+  bool _rediscovering = false;
+
+  /// Stored host is a plain IP (fast, see DiscoveryService's own comment on
+  /// why), which means it goes stale the moment the router hands the clock a
+  /// new DHCP lease -- the one thing that's genuinely stable is the chip ID
+  /// baked into its mDNS name. So on "unreachable", try an mDNS scan and
+  /// match by chip ID rather than name/IP; if found, silently repoint the
+  /// saved device and let the next poll succeed on its own.
+  Future<void> _tryRediscover() async {
+    if (_rediscovering || current == null) return;
+    _rediscovering = true;
+    try {
+      final found = await DiscoveryService.scan(mdnsTimeout: const Duration(seconds: 3));
+      final match = found.where((f) => f.info.chipId == current!.chipId);
+      if (match.isEmpty) return;
+      final newHost = match.first.host;
+      if (newHost.isEmpty || newHost == current!.host) return;
+      debugPrint('rediscovered ${current!.chipId} at $newHost (was ${current!.host})');
+      await updateCurrent(host: newHost);
+    } catch (e) {
+      debugPrint('rediscovery failed: $e');
+    } finally {
+      _rediscovering = false;
     }
   }
 
