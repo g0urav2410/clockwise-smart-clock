@@ -15,10 +15,9 @@
  *
  * Entities used (created automatically by the clock; the `prefix` is the part
  * after the domain, default "clockwise"):
- *   sensor.<p>_time  _date  _dow  _distance  _rssi
- *   binary_sensor.<p>_presence  _moving  _still
+ *   sensor.<p>_time  _date  _dow  _rssi
  *   number.<p>_brightness   select.<p>_mode
- *   switch.<p>_logo  _dim    button.<p>_sync  _reboot
+ *   switch.<p>_logo    button.<p>_sync  _reboot
  */
 
 const SEG = {'0':'abcdef','1':'bc','2':'abged','3':'abgcd','4':'fgbc','5':'afgcd','6':'afgedc','7':'abc','8':'abcdefg','9':'abcfgd'};
@@ -41,18 +40,16 @@ const ALIASES = {
   time:['time','displayed_time'],
   date:['date','displayed_date'],
   dow:['dow','day_of_week'],
-  distance:['distance'],
   rssi:['rssi','wifi_signal'],
-  presence:['presence'],
-  moving:['moving'],
-  still:['still','still_present'],
   brightness:['brightness'],
   mode:['mode'],
   logo:['logo','logo_led'],
-  dim:['dim','dim_when_empty'],
   sync:['sync','sync_time'],
   reboot:['reboot'],
-  online:['online','connectivity']
+  online:['online','connectivity'],
+  // HA slugifies "Leading zero on minutes" from the discovery payload, so the
+  // short suffix the firmware intended is not what the entity ends up called.
+  zeropad:['zeropad','leading_zero_on_minutes']
 };
 
 // Digits render at a fixed design size (h px tall) -- responsiveness comes
@@ -230,7 +227,6 @@ class ClockwiseCard extends HTMLElement {
           </div>
           <div class="chips">
             <span class="chip" id="cw-logo-chip">💡 Logo</span>
-            <span class="chip" id="cw-dim-chip">🌙 Dim empty</span>
             <span class="chip" id="cw-sync">↻ Sync</span>
             <span class="chip warn" id="cw-reboot">⟳ Reboot</span>
           </div>
@@ -248,8 +244,6 @@ class ClockwiseCard extends HTMLElement {
         this._call('select', 'select_option', this._eid('select', 'mode'), { option: b.dataset.mode })));
     this.querySelector('#cw-logo-chip').addEventListener('click', () =>
       this._toggle('logo'));
-    this.querySelector('#cw-dim-chip').addEventListener('click', () =>
-      this._toggle('dim'));
     this.querySelector('#cw-sync').addEventListener('click', () => {
       this._call('button', 'press', this._eid('button', 'sync'));
       this._flash('↻ Sync sent');
@@ -298,18 +292,24 @@ class ClockwiseCard extends HTMLElement {
     // one digit box, so both sides of the colon read consistently.
     const hDisplay = t[0] === undefined ? '' : (t[0].length < 2 ? ' ' + t[0] : t[0]);
     q('#cw-h').innerHTML = digitsHTML(hDisplay, 120);
-    // Single-digit minutes sit next to the colon, outer slot blank -- matches
-    // the physical clock's actual LED layout (near-colon slot lights first,
-    // not the far one). On the hour (minute 0), both go dark, same as the
-    // real face. ' ' renders as a blank spacer in digitsHTML. Only applies
-    // when the clock's own "leading zero on minutes" setting is off -- with
-    // it on, the physical face always shows two real digits ("00"-"59"), and
-    // this card has to match or it silently disagrees with the real clock.
+    // Minutes, rendered the way the physical face currently is.
+    //
+    // The clock has a setting for this and the firmware publishes it; the card
+    // used to ignore it entirely and always draw the unpadded form. Toggling
+    // "leading zero on minutes" changed the real clock and nothing here, which
+    // read as the card being stuck rather than as a card that was never
+    // listening.
+    //
+    // Padded: 05, 00 -- every minute is two lit digits.
+    // Unpadded: single digits sit NEXT TO the colon with the outer slot blank,
+    // matching the real LED layout (the near-colon slot lights first, not the
+    // far one), and minute 0 goes fully dark, same as the face. ' ' renders as
+    // a blank spacer in digitsHTML.
     const zeroPad = this._state('binary_sensor', 'zeropad') === 'on';
     const mMin = t[1] !== undefined ? Number(t[1]) : null;
-    const mDisplay = mMin === null ? '' : (zeroPad
-      ? String(mMin).padStart(2, '0')
-      : (mMin === 0 ? '  ' : (mMin < 10 ? mMin + ' ' : String(mMin))));
+    const mDisplay = mMin === null ? ''
+      : zeroPad ? String(mMin).padStart(2, '0')
+      : (mMin === 0 ? '  ' : (mMin < 10 ? mMin + ' ' : String(mMin)));
     q('#cw-m').innerHTML = digitsHTML(mDisplay, 120);
 
     // date "YYYY-MM-DD"
@@ -330,20 +330,13 @@ class ClockwiseCard extends HTMLElement {
     q('#cw-logo').classList.toggle('on', this._state('switch', 'logo') === 'on');
 
     // status pills
-    const pres = this._state('binary_sensor', 'presence') === 'on';
-    const mov = this._state('binary_sensor', 'moving') === 'on';
-    const stl = this._state('binary_sensor', 'still') === 'on';
-    const dist = this._state('sensor', 'distance');
     const rssi = this._state('sensor', 'rssi');
-    const presTxt = pres ? (mov ? 'Present · moving' : (stl ? 'Present · still' : 'Present')) : 'Clear';
     // connection indicator -- reflects HA reachability (the `online` entity goes
     // offline via MQTT last-will if the clock drops off, even when the clock
     // itself still runs).
     let pills = '';
     if (onlineState !== undefined)
       pills += `<span class="pill"><span class="d ${onlineState === 'on' ? 'g' : 'r'}"></span>${onlineState === 'on' ? 'Connected' : 'Offline'}</span>`;
-    pills += `<span class="pill"><span class="d ${pres ? 'g' : ''}"></span>${presTxt}</span>`;
-    if (pres && this._valid(dist)) pills += `<span class="pill">📏 ${dist} m</span>`;
     if (this._valid(rssi)) pills += `<span class="pill">📶 ${rssi} dBm</span>`;
     q('#cw-status').innerHTML = pills;
 
@@ -357,9 +350,8 @@ class ClockwiseCard extends HTMLElement {
     this.querySelectorAll('#cw-mode b').forEach(b =>
       b.classList.toggle('on', b.dataset.mode === mode));
 
-    // logo / dim chips
+    // logo chip
     q('#cw-logo-chip').classList.toggle('on', this._state('switch', 'logo') === 'on');
-    q('#cw-dim-chip').classList.toggle('on', this._state('switch', 'dim') === 'on');
   }
 }
 

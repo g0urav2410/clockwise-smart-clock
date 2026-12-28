@@ -22,8 +22,7 @@
 <header class="hero">
   <h1>Turn a 7-segment wall clock<br>into a smart clock.</h1>
   <p class="sub">Open-source firmware, a phone app, and Home Assistant integration
-  for an ESP-based clock — automatic time, adaptive brightness, and presence
-  sensing, all running <b>locally</b>. Built and proven on the Ajanta OLC-501,
+  for an ESP-based clock — automatic time and adaptive brightness, all running <b>locally</b>. Built and proven on the Ajanta OLC-501,
   and adaptable to similar displays.</p>
   <div class="cwhero" aria-hidden="true">
     <div class="cwhero-panel">
@@ -80,11 +79,10 @@
   <div class="grid">
     <div class="feat"><div class="ic">🕐</div><h3>Always-right time</h3><p>WiFi + NTP with a real-time-clock backup through power cuts. Handles daylight saving itself.</p></div>
     <div class="feat"><div class="ic">🔆</div><h3>Adaptive brightness</h3><p>Manual, a day/night schedule, or a Sun mode that ramps with real sunrise &amp; sunset for your location.</p></div>
-    <div class="feat"><div class="ic">👋</div><h3>Presence sensing</h3><p>An optional 24 GHz mmWave radar detects presence and distance, and can dim the display when the room's empty.</p></div>
-    <div class="feat"><div class="ic">📱</div><h3>Phone app</h3><p>An Android app auto-discovers the clock on your network for full control and sensor tuning.</p></div>
+    <div class="feat"><div class="ic">📱</div><h3>Phone app</h3><p>An Android app auto-discovers the clock on your network for full control.</p></div>
     <div class="feat"><div class="ic">🏠</div><h3>Home Assistant</h3><p>MQTT auto-discovery builds the whole device automatically, plus a custom clock-face card.</p></div>
     <div class="feat"><div class="ic">🔒</div><h3>Local &amp; secure</h3><p>Runs entirely on the clock — no cloud. PIN-protected API, and over-the-air updates that verify the firmware's checksum before installing it.</p></div>
-    <div class="feat"><div class="ic">💾</div><h3>Backup &amp; restore</h3><p>Save every setting — including the sensor's 32 per-gate thresholds — to a file, and put it back in one tap.</p></div>
+    <div class="feat"><div class="ic">💾</div><h3>Backup &amp; restore</h3><p>Save every setting to a file, and put it back in one tap.</p></div>
   </div>
 
   <!-- AFTER FLASHING -->
@@ -100,8 +98,16 @@
   <h2 class="section-t">How it was built</h2>
   <p class="lede">The clock came with no schematic, no datasheet for its main chip,
   and no documentation. Here's how the display was worked out anyway — finding the
-  driver chips, mapping all 112 LED outputs one at a time, and the two bugs that
-  looked like software but turned out to be power.</p>
+  driver chips, mapping all 112 LED outputs one at a time, and the bugs that
+  looked like software but weren't.</p>
+  <div class="photos">
+    <img loading="lazy" src="images/02-original-board.jpg" alt="The original clock board">
+    <img loading="lazy" src="images/notes-1-goal-mcu-rtc.jpg" alt="Notebook page with the first pinouts">
+    <img loading="lazy" src="images/09-wiring-the-driver-chain.jpg" alt="The D1 Mini wired to the driver chips">
+    <img loading="lazy" src="images/12-it-lives.jpg" alt="LEDs lit on the bare board">
+    <img loading="lazy" src="images/app-home.png" alt="The app's home screen">
+    <img loading="lazy" src="images/app-automations.png" alt="Brightness following the sun in the app">
+  </div>
   <div class="linkrow">
     <a href="how-we-decoded-the-clock.html">🔍 How we decoded the clock</a>
     <a href="reverse-engineering.html">📓 The raw investigation log</a>
@@ -129,11 +135,6 @@
   Home Assistant pieces are a clean reference for any ESP 7-segment clock. Support
   for more boards is planned — the flasher above is built to add them.</p>
 
-  <!-- ROADMAP -->
-  <h2 class="section-t">What's next</h2>
-  <p class="lede">An LDR light sensor, real photos and a wiring diagram, a proper
-  build guide, and support for more boards — see the
-  <a href="https://github.com/g0urav2410/clockwise-smart-clock#roadmap">full roadmap</a>.</p>
 
 </div>
 

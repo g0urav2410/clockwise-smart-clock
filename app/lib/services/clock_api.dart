@@ -45,10 +45,6 @@ class ClockApi {
 
   Map<String, dynamic> _decode(http.Response r) {
     if (r.statusCode == 401) throw ClockAuthException();
-    // 409 is the clock saying "the sensor is mid-exchange, ask again shortly"
-    // -- a calibration run holds it for up to two minutes. Nothing is wrong, so
-    // callers should retry rather than show a failure.
-    if (r.statusCode == 409) throw ClockBusyException();
     if (r.statusCode >= 400) {
       throw ClockApiException('HTTP ${r.statusCode}: ${r.body}');
     }
@@ -74,14 +70,6 @@ class ClockApi {
   /// doesn't know about and can still restore them later.
   Future<Map<String, dynamic>> configRaw() => _get('/api/config');
 
-  /// The sensor's own settings, raw — same reasoning as [configRaw].
-  Future<Map<String, dynamic>> sensorConfigRaw() => _get('/api/sensor/config');
-
-  /// All 32 thresholds, raw. Reading them is 32 UART round-trips on the
-  /// clock's side, so give it room.
-  Future<Map<String, dynamic>> sensorThresholdsRaw() =>
-      _get('/api/sensor/thresholds', timeoutOverride: const Duration(seconds: 20));
-
   /// Live brightness while dragging — applies immediately on the device and is
   /// deliberately *not* persisted. Persist the final value with [setConfig].
   Future<void> setBrightnessLive(int pct) =>
@@ -94,86 +82,7 @@ class ClockApi {
   Future<void> sync() => command('sync');
   Future<void> reboot() => command('reboot');
 
-  // ── HLK-LD2402 presence radar ──
-  Future<SensorState> sensorState() async =>
-      SensorState.fromJson(await _get('/api/sensor'));
-
-  Future<SensorConfig> sensorConfig() async =>
-      SensorConfig.fromJson(await _get('/api/sensor/config'));
-
-  /// Only the keys you pass are changed. `save: true` also commits to the
-  /// sensor's own flash (separate from applying it live). Returns whether
-  /// the write (and, if requested, the flash save) actually succeeded --
-  /// the clock accepts the HTTP request even when the sensor write fails.
-  ///
-  /// Writing all 16 gates' thresholds is up to 32 sequential UART round-trips
-  /// on the clock's side, plus entering config mode -- which is itself slow
-  /// (up to ~2.5s) while the sensor is mid-stream, exactly the case when this
-  /// is called from the live tuning screen. That easily exceeds the default
-  /// 4s client timeout even though the clock is still working, so this uses
-  /// a longer one -- same reasoning as [startCalibration]/[startAutoGain].
-  Future<({bool ok, bool saved})> setSensorConfig(Map<String, dynamic> patch, {bool save = false}) async {
-    final j = await _post('/api/sensor/config', {...patch, if (save) 'save': true},
-        timeoutOverride: const Duration(seconds: 20));
-    return (ok: j['ok'] == true, saved: j['saved'] == true);
-  }
-
-  /// The 16 per-gate trigger + motionless thresholds, on demand (32 round-trips
-  /// on the clock's side, so it's a deliberate load, not part of the settings
-  /// screen opening). A null entry means that gate didn't read back.
-  Future<({List<double?> trigger, List<double?> motionless})> sensorThresholds() async {
-    final j = await _get('/api/sensor/thresholds');
-    List<double?> parse(String k) => ((j[k] as List?) ?? [])
-        .map((v) => v == null ? null : (v as num).toDouble())
-        .toList();
-    return (trigger: parse('triggerThresholdDb'), motionless: parse('motionlessThresholdDb'));
-  }
-
-  /// Writes one gate's threshold(s) without touching any other gate — unlike
-  /// [setSensorConfig]'s array form, which writes positionally from index 0
-  /// and would zero out earlier gates if you sent a short array just to
-  /// change one. `save: true` also commits to the sensor's own flash. Returns
-  /// whether the write (and, if requested, the flash save) actually
-  /// succeeded -- the clock accepts the HTTP request even when the sensor
-  /// write fails.
-  Future<({bool ok, bool saved})> setSensorGate(int gate, {double? triggerDb, double? motionlessDb, bool save = false}) async {
-    final j = await _post('/api/sensor/gate', {
-      'gate': gate,
-      if (triggerDb != null) 'triggerThresholdDb': triggerDb,
-      if (motionlessDb != null) 'motionlessThresholdDb': motionlessDb,
-      if (save) 'save': true,
-    });
-    return (ok: j['ok'] == true, saved: j['saved'] == true);
-  }
-
-  /// Starts calibration and returns as soon as the clock has kicked it off --
-  /// the run itself (up to ~120s; the sensor's own datasheet gives no fixed
-  /// duration for threshold generation, it depends on the room) happens in
-  /// the background on the clock's side. Poll [calibrationProgress] for live
-  /// status instead of waiting on this call.
-  Future<void> startCalibration({int trigger = 3, int hold = 3, int micro = 3}) =>
-      _post('/api/sensor/calibrate', {'trigger': trigger, 'hold': hold, 'micro': micro});
-
-  /// Live status of a calibration run started with [startCalibration] --
-  /// instant, safe to poll every second or two while `running` is true.
-  Future<({bool running, bool done, int percent, bool? ok, bool? interference, int? interferenceGates})>
-      calibrationProgress() async {
-    final j = await _get('/api/sensor/calibrate/progress');
-    return (
-      running: j['running'] == true,
-      done: j['done'] == true,
-      percent: (j['percent'] ?? 0) as int,
-      ok: j['ok'] as bool?,
-      interference: j['interference'] as bool?,
-      interferenceGates: j['interferenceGates'] as int?,
-    );
-  }
-
-  /// Same story as calibrateSensor -- worst case ~11.5s on the clock's side.
-  Future<Map<String, dynamic>> autoGainSensor() =>
-      _post('/api/sensor/autogain', {}, timeoutOverride: const Duration(seconds: 15));
-
-  /// Recent notable events (NTP sync, calibration, radar recovery, boot) from
+  /// Recent notable events (NTP sync, WiFi drops, boot) from
   /// the clock's small in-RAM log -- a stand-in for a serial monitor when
   /// there's no USB plugged in. Oldest first; lost on reboot.
   Future<List<String>> deviceLog() async {
@@ -190,77 +99,6 @@ class ClockApi {
   }
 }
 
-/// `/api/sensor` — live readings, cheap to poll.
-class SensorState {
-  final bool connected, presence, moving, still, engineering;
-  final int distanceCm;
-  final List<double> triggerEnergyDb, motionlessEnergyDb;
-
-  SensorState({
-    required this.connected,
-    required this.presence,
-    required this.moving,
-    required this.still,
-    required this.engineering,
-    required this.distanceCm,
-    this.triggerEnergyDb = const [],
-    this.motionlessEnergyDb = const [],
-  });
-
-  factory SensorState.fromJson(Map<String, dynamic> j) => SensorState(
-        connected: j['connected'] == true,
-        presence: j['presence'] == true,
-        moving: j['moving'] == true,
-        still: j['still'] == true,
-        engineering: j['engineering'] == true,
-        distanceCm: (j['distanceCm'] ?? 0) as int,
-        triggerEnergyDb: ((j['triggerEnergyDb'] as List?) ?? [])
-            .map((v) => (v as num).toDouble())
-            .toList(),
-        motionlessEnergyDb: ((j['motionlessEnergyDb'] as List?) ?? [])
-            .map((v) => (v as num).toDouble())
-            .toList(),
-      );
-}
-
-/// `/api/sensor/config` — lives mostly on the sensor's own flash, read
-/// through the clock. Slow-ish to fetch (~35 small serial round-trips on the
-/// clock's side); only load this when a settings screen actually opens.
-class SensorConfig {
-  final String? firmware, serial;
-  final double maxDistanceM;
-  final int disappearDelaySec;
-  final int powerInterference; // 0 not run, 1 clear, 2 interference
-  final bool engineering;
-  final List<double> triggerThresholdDb, motionlessThresholdDb;
-
-  SensorConfig({
-    this.firmware,
-    this.serial,
-    required this.maxDistanceM,
-    required this.disappearDelaySec,
-    required this.powerInterference,
-    required this.engineering,
-    this.triggerThresholdDb = const [],
-    this.motionlessThresholdDb = const [],
-  });
-
-  factory SensorConfig.fromJson(Map<String, dynamic> j) => SensorConfig(
-        firmware: j['firmware'] as String?,
-        serial: j['serial'] as String?,
-        maxDistanceM: ((j['maxDistanceM'] ?? 5.0) as num).toDouble(),
-        disappearDelaySec: (j['disappearDelaySec'] ?? 5) as int,
-        powerInterference: (j['powerInterference'] ?? 0) as int,
-        engineering: j['engineering'] == true,
-        triggerThresholdDb: ((j['triggerThresholdDb'] as List?) ?? [])
-            .map((v) => (v as num).toDouble())
-            .toList(),
-        motionlessThresholdDb: ((j['motionlessThresholdDb'] as List?) ?? [])
-            .map((v) => (v as num).toDouble())
-            .toList(),
-      );
-}
-
 class ClockApiException implements Exception {
   final String message;
   ClockApiException(this.message);
@@ -271,17 +109,19 @@ class ClockAuthException extends ClockApiException {
   ClockAuthException() : super('Wrong or missing PIN');
 }
 
-/// HTTP 409 — the clock is mid-exchange with the sensor (typically a
-/// calibration run, which holds it for up to two minutes). Transient by
-/// definition: retry, don't report it as a failure.
-class ClockBusyException extends ClockApiException {
-  ClockBusyException() : super('Sensor busy');
-}
-
 /// `/api/info` — identity, reachable without a PIN.
 class ClockInfo {
   final String name, fw, ip, chipId;
   final bool authRequired;
+
+  /// Which product answered. Clockwise's own firmware doesn't send this at
+  /// all (null here); sibling products built from this codebase do -- the
+  /// Presently presence sensor sends "presently". Used to keep those out
+  /// of this app's discovery, which otherwise treats anything answering
+  /// /api/info on the LAN as a clock. That actually happened once: a
+  /// Presently node turned up in this app's device list, fully
+  /// controllable, because nothing distinguished them.
+  final String? product;
 
   /// Static device-health facts (don't change while running) — null on
   /// firmware predating them.
@@ -289,7 +129,7 @@ class ClockInfo {
   final int? cpuFreqMHz, sketchSize, freeSketchSpace, flashChipSize;
 
   /// True for the ESP32-C3 build (firmware_c3), false for the ESP8266 build
-  /// (firmware_pio). The two implement genuinely different hardware and
+  /// (firmware). The two implement genuinely different hardware and
   /// debug-command sets with no capability-flags API yet to ask directly
   /// (deliberately deferred), so this is the cheap stand-in: cpuFreqMHz is a
   /// hardware fact neither board can fake or the user rename away -- 160 only
@@ -302,6 +142,7 @@ class ClockInfo {
     required this.ip,
     required this.chipId,
     required this.authRequired,
+    this.product,
     this.lastResetReason,
     this.cpuFreqMHz,
     this.sketchSize,
@@ -315,6 +156,7 @@ class ClockInfo {
     ip: j['ip'] ?? '',
     chipId: j['chipId'] ?? '',
     authRequired: j['authRequired'] == true,
+    product: j['product'] as String?,
     lastResetReason: j['lastResetReason'] as String?,
     cpuFreqMHz: (j['cpuFreqMHz'] as num?)?.toInt(),
     sketchSize: (j['sketchSize'] as num?)?.toInt(),
@@ -326,7 +168,7 @@ class ClockInfo {
 /// `/api/state` — live values, polled while Home is foregrounded.
 class ClockStateData {
   final int brightness, rssi, uptimeMinutes;
-  final bool presence, mqttConnected;
+  final bool mqttConnected;
   final String lastSync;
 
   /// The clock's own time, read off its RTC — deliberately not the phone's
@@ -340,13 +182,16 @@ class ClockStateData {
   final double? sunElev;
   final int? sunPct;
 
+  /// Whether the brightness floor is currently being driven from outside, and
+  /// whether whoever was driving it has gone quiet. The floor only applies
+  /// while [minFollowing] is true and [minStale] is false — there is no
+  /// set-it-by-hand mode, so the config's `minPct` on its own says nothing
+  /// about whether it is in effect.
+  final bool minFollowing, minStale;
+
   /// The clock's own current UTC offset, DST already applied by the device.
   /// Null on firmware predating it — callers fall back to the saved zone.
   final double? tzOffsetHours;
-
-  /// True while the presence overlay currently has brightness dimmed for an
-  /// empty room -- null on firmware predating the feature.
-  final bool? presenceDimActive;
 
   /// Rough device-health readout -- see MANUAL.md "The clock face on Home"
   /// for why there's no real "CPU load %" on this chip. Null on firmware
@@ -418,7 +263,6 @@ class ClockStateData {
 
   ClockStateData({
     required this.brightness,
-    required this.presence,
     required this.lastSync,
     required this.rssi,
     required this.uptimeMinutes,
@@ -429,8 +273,9 @@ class ClockStateData {
     this.rtcOk = false,
     this.sunElev,
     this.sunPct,
+    this.minFollowing = false,
+    this.minStale = false,
     this.tzOffsetHours,
-    this.presenceDimActive,
     this.freeHeap,
     this.heapFragPct,
     this.maxFreeBlock,
@@ -450,7 +295,6 @@ class ClockStateData {
 
   factory ClockStateData.fromJson(Map<String, dynamic> j) => ClockStateData(
     brightness: (j['brightness'] ?? 0) as int,
-    presence: j['presence'] == true,
     lastSync: (j['lastSync'] ?? '').toString(),
     rssi: (j['rssi'] ?? 0) as int,
     uptimeMinutes: (j['uptime'] ?? 0) as int,
@@ -461,8 +305,9 @@ class ClockStateData {
     rtcOk: j['rtcOk'] == true,
     sunElev: (j['sunElev'] as num?)?.toDouble(),
     sunPct: (j['sunPct'] as num?)?.toInt(),
+    minFollowing: j['minFollowing'] == true,
+    minStale: j['minStale'] == true,
     tzOffsetHours: (j['tzOff'] as num?)?.toDouble(),
-    presenceDimActive: j['presenceDimActive'] as bool?,
     freeHeap: (j['freeHeap'] as num?)?.toInt(),
     heapFragPct: (j['heapFragPct'] as num?)?.toInt(),
     maxFreeBlock: (j['maxFreeBlock'] as num?)?.toInt(),
@@ -534,26 +379,37 @@ class ClockConfig {
   /// Manual mode's own level, likewise separate.
   final int manual;
 
+  /// Minimum-brightness floor: while [minEnabled], the automatic modes may not
+  /// take the display below [minPct]. Manual mode is exempt — dragging the
+  /// slider down is an explicit instruction the floor must not fight.
+  ///
+  /// [minPct] is read-only from the app's side. It is whatever Home Assistant
+  /// last wrote over MQTT, and only applies while HA is still writing: the
+  /// clock ignores it after [minStaleMin] minutes of silence, and after a
+  /// reboot until HA speaks again. Setting it by hand is deliberately not
+  /// offered — a fixed floor is what sunNight/night already are.
+  final bool minEnabled;
+  final int minPct;
+
+  /// Minutes of MQTT silence after which the floor stops being applied.
+  /// 0 disables the check.
+  final int minStaleMin;
+
   /// POSIX TZ rule (e.g. "IST-5:30", or "EST5EDT,M3.2.0,M11.1.0" for a
   /// DST-observing region). Set once via the city picker in Location;
   /// newlib on the clock resolves DST from this on every NTP resync, no
-  /// ongoing app involvement needed. See ISSUES.md #5.
+  /// ongoing app involvement needed.
   final String tz;
-
-  /// Presence dimming overlay -- works on top of whichever mode (manual,
-  /// schedule, sun) is active. Off by default.
-  final bool presenceDim;
-  final int presenceAway, presenceTimeout;
-
-  /// The one UART is either the radar's (false, default) or a USB debug
-  /// console's (true) -- never both. Turning debug on pauses the sensor.
-  final bool serialDebug;
 
   /// Optional scheduled restart, off by default -- resets heap fragmentation
   /// to 0 rather than trying to eliminate it. autoRebootDays is free-form
   /// (the UI offers day/week/month presets: 1/7/30).
   final bool autoReboot;
   final int autoRebootDays, autoRebootHour;
+  /// "YYYY-MM-DD" the schedule will next fire, computed firmware-side from
+  /// its persisted anchor day -- null when autoReboot is off (the firmware
+  /// only includes the field at all while the schedule is active).
+  final String? autoRebootNext;
 
   /// WiFi modem sleep. Nullable on purpose, unlike its neighbours: the
   /// ESP8266 keeps its radio awake unconditionally and sends no such key, so
@@ -591,14 +447,14 @@ class ClockConfig {
     this.sunFull = 100,
     this.sunNight = 0,
     this.manual = 100,
+    this.minEnabled = false,
+    this.minPct = 0,
+    this.minStaleMin = 30,
     this.tz = 'IST-5:30',
-    this.presenceDim = false,
-    this.presenceAway = 0,
-    this.presenceTimeout = 5,
-    this.serialDebug = false,
     this.autoReboot = false,
     this.autoRebootDays = 7,
     this.autoRebootHour = 4,
+    this.autoRebootNext,
     this.wifiPowerSave,
   });
 
@@ -631,18 +487,19 @@ class ClockConfig {
     sunFull: (j['sunFull'] ?? j['full'] ?? 100) as int,
     sunNight: (j['sunNight'] ?? j['night'] ?? 0) as int,
     manual: (j['manual'] ?? j['full'] ?? 100) as int,
+    // Absent on older firmware, which had no floor -- default to off.
+    minEnabled: j['minEnabled'] == true,
+    minPct: (j['minPct'] ?? 0) as int,
+    minStaleMin: (j['minStaleMin'] ?? 30) as int,
     autoSync: j['autoSync'] != false,
     oeFreq: (j['oeFreq'] ?? 20000) as int,
     logo: j['logo'] != false,
     zeroPad: j['zeroPad'] == true,
     tz: j['tz'] ?? 'IST-5:30',
-    presenceDim: j['presenceDim'] == true,
-    presenceAway: (j['presenceAway'] ?? 0) as int,
-    presenceTimeout: (j['presenceTimeout'] ?? 5) as int,
-    serialDebug: j['serialDebug'] == true,
     autoReboot: j['autoReboot'] == true,
     autoRebootDays: (j['autoRebootDays'] ?? 7) as int,
     autoRebootHour: (j['autoRebootHour'] ?? 4) as int,
+    autoRebootNext: j['autoRebootNext'] as String?,
     // No `?? false`: absent must stay null so the UI can tell
     // "this clock hasn't got that" from "it's switched off".
     wifiPowerSave: j['wifiPowerSave'] as bool?,

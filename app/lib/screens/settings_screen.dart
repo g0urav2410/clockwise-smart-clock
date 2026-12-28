@@ -19,7 +19,6 @@ import 'add_device_screen.dart';
 import 'debug_screen.dart';
 import 'device_log_screen.dart';
 import 'home_screen.dart' show showToast;
-import 'sensor_screen.dart';
 
 class SettingsScreen extends StatelessWidget {
   const SettingsScreen({super.key});
@@ -42,8 +41,6 @@ class SettingsScreen extends StatelessWidget {
               'Address, App PIN', const AdvancedPage()),
           _tile(context, Icons.cloud_outlined, 'MQTT / Home Assistant',
               'Broker for the Home Assistant integration', const MqttPage()),
-          _tile(context, Icons.sensors, 'Presence sensor',
-              'Live radar data, calibration', const SensorScreen()),
           _tile(context, Icons.bug_report_outlined, 'Display tuning',
               'Brightness curve, PWM frequency, step test',
               const DebugScreen()),
@@ -398,11 +395,6 @@ class DevicePage extends StatelessWidget {
 /// Verified as an exact round trip against the real clock -- backed up, changed
 /// settings deliberately, restored, and every field matched.
 ///
-/// Covers the sensor too: its range/delay settings and all 32 per-gate
-/// thresholds. Those live in the sensor's own flash rather than the clock's,
-/// and are the slowest thing here to rebuild by hand -- a calibration run with
-/// someone in the room can wreck a careful tuning in seconds.
-///
 /// What it does NOT cover, deliberately: WiFi credentials and the API PIN,
 /// which the clock never includes in /api/config, so a backup file is safe to
 /// keep or share.
@@ -432,22 +424,10 @@ class _BackupCardState extends State<_BackupCard> {
     setState(() { _busy = true; _status = null; });
     try {
       final cfg = await api.configRaw();
-      // The sensor half is best-effort: it may be mid-calibration (409) or
-      // simply unplugged, and that must not cost you the clock settings too.
-      Map<String, dynamic>? sensor, thresholds;
-      String note = '';
-      try {
-        sensor = await api.sensorConfigRaw();
-        thresholds = await api.sensorThresholdsRaw();
-      } catch (_) {
-        note = ' (sensor unavailable — clock settings only)';
-      }
       final backup = <String, dynamic>{
         'clockwiseBackup': 1,
         'savedAt': DateTime.now().toIso8601String(),
         'config': cfg,
-        if (sensor != null) 'sensor': sensor,
-        if (thresholds != null) 'thresholds': thresholds,
       };
       // Pretty-printed: a backup is something a person may well open, read, or
       // hand-edit before restoring.
@@ -471,8 +451,7 @@ class _BackupCardState extends State<_BackupCard> {
       if (mounted) {
         setState(() {
           _busy = false;
-          _status = 'Saved ${cfg.length} clock settings'
-              '${thresholds != null ? ' + sensor tuning' : ''}.$note';
+          _status = 'Saved ${cfg.length} clock settings.';
         });
       }
     } catch (e) {
@@ -498,26 +477,7 @@ class _BackupCardState extends State<_BackupCard> {
       final isWrapped = parsed.containsKey('config');
       final cfg = isWrapped ? (parsed['config'] as Map).cast<String, dynamic>() : parsed;
       await api.setConfig(cfg);
-      var msg = 'Restored ${cfg.length} clock settings';
-
-      if (isWrapped) {
-        final sensor = parsed['sensor'] as Map?;
-        final th = parsed['thresholds'] as Map?;
-        // Sent as one write with save:true -- the clock commits all 32
-        // thresholds to the sensor's flash in a single session (~6s) rather
-        // than 32 separate round-trips.
-        final patch = <String, dynamic>{
-          if (sensor?['maxDistanceM'] != null) 'maxDistanceM': sensor!['maxDistanceM'],
-          if (sensor?['disappearDelaySec'] != null) 'disappearDelaySec': sensor!['disappearDelaySec'],
-          if (th?['triggerThresholdDb'] != null) 'triggerThresholdDb': th!['triggerThresholdDb'],
-          if (th?['motionlessThresholdDb'] != null) 'motionlessThresholdDb': th!['motionlessThresholdDb'],
-        };
-        if (patch.isNotEmpty) {
-          setState(() => _status = 'Restoring sensor tuning…');
-          final r = await api.setSensorConfig(patch, save: true);
-          msg += r.saved ? ' + sensor tuning' : ' (sensor tuning FAILED to save)';
-        }
-      }
+      final msg = 'Restored ${cfg.length} clock settings';
 
       if (mounted) {
         setState(() { _busy = false; _status = '$msg.'; });
@@ -1034,10 +994,52 @@ class _AutoRebootCardState extends State<_AutoRebootCard> {
                 ctl.patchConfig({'autoRebootHour': v.round()});
               },
             ),
+            if (cfg.autoRebootNext != null) ...[
+              const SizedBox(height: 12),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                decoration: BoxDecoration(
+                  color: c.accent.withValues(alpha: 0.08),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Row(
+                  children: [
+                    Icon(Icons.event_repeat, size: 14, color: c.accent),
+                    const SizedBox(width: 8),
+                    Text(
+                      'Next restart: ${_formatNextReboot(cfg.autoRebootNext!)}',
+                      style: TextStyle(
+                          fontSize: 12, color: c.title, fontWeight: FontWeight.w500),
+                    ),
+                  ],
+                ),
+              ),
+            ],
           ],
         ],
       ),
     );
+  }
+
+  // "YYYY-MM-DD" -> "Today"/"Tomorrow"/"Sat, 9 Aug" -- the clock computes the
+  // actual date server-side (from its persisted anchor day), this just makes
+  // it readable rather than showing the raw ISO string.
+  static const _wd = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+  static const _mo = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+                       'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+  String _formatNextReboot(String iso) {
+    final p = iso.split('-');
+    if (p.length != 3) return iso;
+    final y = int.tryParse(p[0]), m = int.tryParse(p[1]), d = int.tryParse(p[2]);
+    if (y == null || m == null || d == null) return iso;
+    final date = DateTime(y, m, d);
+    final today = DateTime.now();
+    final todayLocal = DateTime(today.year, today.month, today.day);
+    final diff = date.difference(todayLocal).inDays;
+    if (diff == 0) return 'Today, ${_hour.toString().padLeft(2, '0')}:00';
+    if (diff == 1) return 'Tomorrow, ${_hour.toString().padLeft(2, '0')}:00';
+    return '${_wd[date.weekday - 1]}, ${date.day} ${_mo[date.month - 1]}';
   }
 }
 
@@ -1144,11 +1146,16 @@ class _MqttPageState extends State<MqttPage> {
   final _mqttPort = TextEditingController();
   final _mqttUser = TextEditingController();
   final _mqttPass = TextEditingController();
-  bool _filled = false;
+  // Keyed on which device's data is currently in the fields, not just
+  // whether they've ever been filled -- so if the selected device changes
+  // while this page happens to still be mounted, the fields refill from the
+  // new device instead of keeping the old one's host/port/user showing.
+  String? _filledForChipId;
 
   void _fill(ClockController ctl) {
-    if (_filled || ctl.config == null) return;
-    _filled = true;
+    final chipId = ctl.current?.chipId;
+    if (_filledForChipId == chipId || ctl.config == null) return;
+    _filledForChipId = chipId;
     _mqttHost.text = ctl.config!.mqttHost;
     _mqttPort.text = ctl.config!.mqttPort.toString();
     _mqttUser.text = ctl.config!.mqttUser;

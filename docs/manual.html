@@ -64,10 +64,6 @@ WiFi — no cloud, no account, no broker required.</p>
 <td>RTC</td>
 <td>SD3078 over I²C at address <code>0x32</code></td>
 </tr>
-<tr>
-<td>Presence</td>
-<td>HLK-LD2402 24GHz mmWave radar, on the ESP's hardware UART — engineering mode, full data. Driver: the standalone <a href="https://github.com/g0urav2410/LD2402">LD2402</a> library</td>
-</tr>
 </tbody>
 </table>
 <h3 id="pins">Pins</h3>
@@ -118,26 +114,15 @@ WiFi — no cloud, no account, no broker required.</p>
 <tr>
 <td>UART RX/TX</td>
 <td>3 / 1</td>
-<td>HLK-LD2402 radar (TX→RX, RX→TX), 115200 8N1</td>
+<td>USB debug console, 115200 8N1</td>
 </tr>
 </tbody>
 </table>
-<p><strong>The UART is the radar's alone — there is no serial command console.</strong> The
-sensor's binary data would otherwise be misread as console commands (it blanked
-the display).</p>
-<p><strong>USB flashing needs the sensor disconnected.</strong> The sensor and the USB-serial
-chip both drive the same RX pin, and in engineering mode the sensor streams
-continuously (~775 bytes/s), which garbles the uploader's handshake — the board
-enters its bootloader and then times out waiting for a clean packet. Pull the
-sensor's power (or just its <strong>T</strong> wire) before flashing over USB and put it back
-afterwards. <strong>With the sensor connected, OTA is the only way in</strong> — so keep OTA
-working.</p>
 <p>Brightness is <strong>only</strong> ever changed by PWM on <code>PIN_OE</code>. Because OE is active
 low, the firmware writes <code>1023 - duty</code>: a larger duty means a brighter display.</p>
 <p>The button wires between <strong>D2 and GND</strong>, the ordinary way: the internal
 pull-up holds it HIGH when idle and pressing pulls it LOW. No external resistor.</p>
-<p>D2 is one of the five ESP8266 pins with no boot-time role (the mmWave sensor is
-on the hardware UART, not D2). The button was previously on D0, which
+<p>D2 is one of the five ESP8266 pins with no boot-time role. The button was previously on D0, which
 sits in the RTC domain, can read HIGH around reset, and has a pull-<strong>down</strong> that
 only exists under <code>INPUT_PULLDOWN_16</code> — plain <code>INPUT</code> left it floating, and
 floating noise here reads as a reset. <strong>D0 is now spare.</strong></p>
@@ -423,6 +408,61 @@ affect the others.</p>
 <code>transition</code> minutes to ramp rather than switch.</p>
 <p>All automatic changes run from the RTC on the device itself. <strong>No WiFi, phone,
 or broker is needed</strong> — if the network is down the clock still dims correctly.</p>
+<h3 id="the-minimum-brightness-floor">The minimum-brightness floor</h3>
+<p>A level the automatic modes may not go below. With <code>minEnabled</code> on, anything
+Schedule or Sun asks for under <code>minPct</code> is lifted to <code>minPct</code> instead. It only
+ever raises the dim end — a mode asking for more than the floor is left alone,
+so setting the floor to 40 does not cap a 100% midday.</p>
+<p><strong>Manual mode is exempt.</strong> Dragging the slider to 2% is an explicit
+instruction; a floor that fought your own finger would read as a broken
+slider. The card is hidden in the app in Manual mode for the same reason.</p>
+<p>The point of it is remote control, and that is now its <em>only</em> purpose. This
+clock has no light sensor and is not getting one, but the floor is exposed to
+Home Assistant as a writable <code>number</code> + <code>switch</code> pair, so an automation can
+steer it from a light reading taken by <strong>some other device on the network</strong> —
+here, the LDR on the Presently sensor node, which publishes its own light
+level to the same broker. The clock knows nothing about any of that; it just
+honours whatever the floor currently says.</p>
+<p><strong>The floor only applies while Home Assistant is actually driving it.</strong> In the
+app <code>minPct</code> is a readout, not a field — it shows what HA last sent. There is
+no set-it-by-hand mode, because a fixed floor is exactly what Schedule's
+<code>night</code> and Sun mode's <code>sunNight</code> already are, and having two ways to do it
+made the switch mean two different things.</p>
+<p>So there are three states, not two, and the app names all three:</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>minEnabled</code> off</td>
+<td>no floor</td>
+</tr>
+<tr>
+<td>on, nothing has written it</td>
+<td><strong>waiting</strong> — the floor does not apply</td>
+</tr>
+<tr>
+<td>on, written within <code>minStaleMin</code></td>
+<td><strong>following</strong> — the floor applies</td>
+</tr>
+</tbody>
+</table>
+<p>A floor that has gone quiet for longer than <code>minStaleMin</code> (default 30 minutes)
+stops being applied and the mode's own night level takes over. Nothing is
+erased; the next write revives it. This lives in the firmware rather than in a
+Home Assistant automation on purpose — HA going down is one of the failures it
+protects against, so a watchdog inside HA would fail at exactly the wrong
+moment.</p>
+<p>The same rule covers reboots, which is subtler and was a real bug: the "has it
+been written" marker is deliberately not persisted, so a clock that reboots
+comes back <strong>waiting</strong>, not frozen at whatever HA last said before the power
+cut. <code>minFollowing</code> and <code>minStale</code> in <code>/api/state</code> report which state it is in,
+and a <code>Brightness floor stale</code> diagnostic entity (device class <code>problem</code>)
+surfaces it in Home Assistant without being asked.</p>
 <hr>
 <h2 id="sun-mode">Sun mode</h2>
 <p>Brightness follows the sun's height for your location, computed on the ESP from
@@ -485,7 +525,7 @@ the middle hours differing because the eye can't rank opacity that finely.</p>
 <p>The day's sun positions are computed once and cached, so the twilight sliders can
 show the time an angle produces on every frame of a drag.</p>
 <h3 id="testing-sun-mode-without-waiting-for-dusk">Testing sun mode without waiting for dusk</h3>
-<p><code>firmware_pio/tools_fake_sun.py</code> shifts the clock's longitude to fake a
+<p><code>firmware/tools_fake_sun.py</code> shifts the clock's longitude to fake a
 different sun position, leaving the RTC untouched:</p>
 <pre><code>py tools_fake_sun.py --host 192.168.0.50 25        aim sun mode at 25%
 py tools_fake_sun.py --host 192.168.0.50 restore   put the real longitude back
@@ -565,7 +605,7 @@ padded: its tens digit is a half-digit wired only for <code>1</code>.</p>
 <tr>
 <td>GET</td>
 <td><code>/api/log</code></td>
-<td>recent notable events (NTP, calibration, sensor recovery, config changes, boot) — see <a href="#device-log--debug-console">Device log</a></td>
+<td>recent notable events (NTP, config changes, boot) — see <a href="#device-log--debug-console">Device log</a></td>
 </tr>
 <tr>
 <td>POST</td>
@@ -579,12 +619,11 @@ padded: its tens digit is a half-digit wired only for <code>1</code>.</p>
 </tr>
 </tbody>
 </table>
-<p>Errors are uniform: <strong>401</strong> wrong or missing PIN, <strong>400</strong> malformed body, <strong>409</strong>
-the sensor is mid-exchange (retry shortly), <strong>504</strong> the sensor isn't answering
-at all, <strong>413</strong> body too large.</p>
+<p>Errors are uniform: <strong>401</strong> wrong or missing PIN, <strong>400</strong> malformed body,
+<strong>413</strong> body too large.</p>
 <p><code>/api/state</code> returns:</p>
 <pre><code class="language-json">{&quot;time&quot;:&quot;19:24:13&quot;,&quot;date&quot;:&quot;2026-07-18&quot;,&quot;dow&quot;:6,&quot;rtcOk&quot;:true,
- &quot;sunElev&quot;:17.83,&quot;sunPct&quot;:15,&quot;brightness&quot;:15,&quot;presence&quot;:false,
+ &quot;sunElev&quot;:17.83,&quot;sunPct&quot;:15,&quot;brightness&quot;:15,
  &quot;lastSync&quot;:&quot;2026-07-18 19:21:51 Sat&quot;,&quot;rssi&quot;:-65,&quot;uptime&quot;:90,
  &quot;mqttConnected&quot;:false,&quot;manualMode&quot;:false,
  &quot;freeHeap&quot;:31992,&quot;heapFragPct&quot;:2,&quot;maxFreeBlock&quot;:31480,&quot;loopHz&quot;:18428}
@@ -661,6 +700,21 @@ subset to <code>POST /api/config</code>.</p>
 <td>Sun mode night level</td>
 </tr>
 <tr>
+<td><code>minEnabled</code></td>
+<td>false</td>
+<td>let Home Assistant drive a minimum-brightness floor</td>
+</tr>
+<tr>
+<td><code>minPct</code></td>
+<td>0</td>
+<td>the floor, 0–100. Written by HA over MQTT, read-only in the app. Automatic modes only — Manual is exempt</td>
+</tr>
+<tr>
+<td><code>minStaleMin</code></td>
+<td>30</td>
+<td>minutes of MQTT silence after which the floor stops being applied</td>
+</tr>
+<tr>
 <td><code>lat</code> / <code>lon</code></td>
 <td>20.59 / 78.96</td>
 <td>location for sun maths</td>
@@ -726,19 +780,9 @@ subset to <code>POST /api/config</code>.</p>
 <td>daily 03:00 NTP check</td>
 </tr>
 <tr>
-<td><code>timeout</code></td>
-<td>300</td>
-<td>presence timeout, seconds</td>
-</tr>
-<tr>
 <td><code>mqttHost</code> / <code>mqttPort</code> / <code>mqttUser</code></td>
 <td>—</td>
 <td>optional broker</td>
-</tr>
-<tr>
-<td><code>serialDebug</code></td>
-<td>false</td>
-<td>USB debug console armed (sensor paused while armed + unplugged)</td>
 </tr>
 <tr>
 <td><code>autoReboot</code></td>
@@ -760,23 +804,12 @@ subset to <code>POST /api/config</code>.</p>
 <p><code>sched</code> is a legacy boolean kept for older MQTT clients. Sending it alone forces
 Manual or Schedule; sending <code>mode</code> in the same payload takes precedence.</p>
 <hr>
-<h2 id="serial-console-behind-a-toggle">Serial console — behind a toggle</h2>
-<p>The hardware UART is normally the HLK-LD2402 radar's; the sensor's binary data
-would be misread as commands (it blanked the display), so the serial console is
-<strong>off by default</strong>. Everything the old console did is now done through the app /
-<code>/api/*</code> and OTA.</p>
-<p>If you do need the console (bench work, a repair), there's a persisted toggle —
-<strong>Settings → Presence sensor → USB serial debug</strong> (<code>serialDebug</code> in
-<code>/api/config</code>). How it behaves, simply:</p>
-<ul>
-<li><strong>Off (default):</strong> UART is the sensor's; no console.</li>
-<li><strong>On + sensor still plugged in:</strong> the sensor keeps working; the console stays
-  <strong>asleep</strong>. Flipping the toggle can't break anything.</li>
-<li><strong>On + sensor unplugged:</strong> ~2 s after the stream stops, the console <strong>wakes
-  up</strong> — the same command set listed in
-  <a href="https://github.com/g0urav2410/clockwise-smart-clock/blob/master/firmware/SERIAL_COMMANDS.md">firmware/SERIAL_COMMANDS.md</a>.</li>
-</ul>
-<p>USB <em>flashing</em> works regardless of the toggle. Turn it off to return to normal.</p>
+<h2 id="serial-console">Serial console</h2>
+<p>The hardware UART has no other consumer, so the USB serial console always
+runs — the same command set listed in
+<a href="https://github.com/g0urav2410/clockwise-smart-clock/blob/master/firmware/SERIAL_COMMANDS.md">firmware/SERIAL_COMMANDS.md</a>. Everyday use goes
+through the app / <code>/api/*</code> and OTA; the console is there for bench work and
+repairs.</p>
 <hr>
 <h2 id="device-health">Device health</h2>
 <p>The ESP8266 has no real task scheduler and so no "CPU load %" to report — the
@@ -803,7 +836,7 @@ closest useful equivalent, shown in <strong>Settings → Device → Device healt
 </tr>
 <tr>
 <td>Main loop rate</td>
-<td>How many times/sec the firmware's main loop completes. The closest thing to "how busy is it" — dips while the firmware is mid-exchange with the sensor (a settings read, a threshold save) or during an OTA. Serving HTTP no longer affects it: the web server is asynchronous. <strong>Only compare this against itself within one firmware version.</strong> Each build has its own baseline (the chip runs code from flash through a small instruction cache, and rebuilding shifts the layout), so a lower number after an update is normal and means nothing. A sudden drop <em>without</em> a firmware change is the signal worth acting on.</td>
+<td>How many times/sec the firmware's main loop completes. The closest thing to "how busy is it" — dips during an OTA. Serving HTTP no longer affects it: the web server is asynchronous. <strong>Only compare this against itself within one firmware version.</strong> Each build has its own baseline (the chip runs code from flash through a small instruction cache, and rebuilding shifts the layout), so a lower number after an update is normal and means nothing. A sudden drop <em>without</em> a firmware change is the signal worth acting on.</td>
 </tr>
 <tr>
 <td>CPU speed</td>
@@ -834,11 +867,10 @@ retimed), so the first restart is properly a full interval away.</p>
 <h2 id="device-log-debug-console">Device log &amp; debug console</h2>
 <p><strong>Settings → Device log</strong> — a small in-RAM rolling log (40 entries, lost on
 reboot) plus a command input, for debugging without a USB cable. Goes entirely
-over WiFi/HTTP — it never touches the physical UART pins the sensor uses, so
-it works regardless of sensor/debug-console mode.</p>
-<p><strong>What's logged</strong>: boot (with reset reason), NTP sync results, calibration
-start/result, sensor auto-recovery, WiFi connect/disconnect, and any settings
-change (which keys changed, not values — passwords live in the same payloads).
+over WiFi/HTTP — it never touches the physical UART pins.</p>
+<p><strong>What's logged</strong>: boot (with reset reason), NTP sync results, WiFi
+connect/disconnect, and any settings change (which keys changed, not values —
+passwords live in the same payloads).
 <strong>WiFi drops</strong> get one line when the connection goes, one when it returns, with
 how long it was away — not one per retry. The SDK re-announces a disconnection
 every few seconds until it reconnects, and logging each of those used to fill
@@ -875,11 +907,9 @@ actually want.</p>
 </tr>
 </tbody>
 </table>
-<p>It is <em>not</em> a full mirror of the physical USB console's continuous output
-(the per-second tick log, etc.) — those exist behind <code>serialDebug</code> specifically
-because writing to Serial at all sends bytes out on the wire the sensor's RX
-listens on, so most of that output is intentionally suppressed while the
-sensor is active anyway.</p>
+<p>It is <em>not</em> a full mirror of the physical USB console's continuous output (the
+per-second tick log, etc.) — that stays on the physical console, not this
+HTTP-backed log.</p>
 <p><strong>Commands</strong> (<code>POST /api/debugcmd</code>, <code>{"cmd":"..."}</code>) mirror the same set the
 physical console takes (see
 <a href="https://github.com/g0urav2410/clockwise-smart-clock/blob/master/firmware/SERIAL_COMMANDS.md">firmware/SERIAL_COMMANDS.md</a>) — but
@@ -894,124 +924,11 @@ own safety net is that leaving the Device log screen after entering it from
 there automatically sends <code>r</code> to resume. <code>/api/state</code>'s <code>manualMode</code> field
 also drives a persistent warning banner if it's ever left on.</p>
 <hr>
-<h2 id="presence-sensor-hlk-ld2402">Presence sensor (HLK-LD2402)</h2>
-<p>On the hardware UART, engineering mode — full data. Controlled from
-<strong>Settings → Presence sensor</strong> in the app, over these endpoints:</p>
-<table>
-<thead>
-<tr>
-<th>Endpoint</th>
-<th>Purpose</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td><code>GET /api/sensor</code></td>
-<td>live: presence, moving/still, distance, 32 energy gates (16 motion + 16 micro)</td>
-</tr>
-<tr>
-<td><code>GET /api/sensor/config</code></td>
-<td>firmware, max distance, disappearance delay, power-interference status</td>
-</tr>
-<tr>
-<td><code>POST /api/sensor/config</code></td>
-<td>set max distance / delay / mode / thresholds (<code>save:true</code> also commits to the sensor's flash)</td>
-</tr>
-<tr>
-<td><code>GET /api/sensor/thresholds</code></td>
-<td>all 16 motion + 16 micro per-gate thresholds</td>
-</tr>
-<tr>
-<td><code>POST /api/sensor/gate</code></td>
-<td><code>{"gate":N, "triggerThresholdDb":x, "motionlessThresholdDb":y, "save":true}</code> — writes one gate without touching the other 15</td>
-</tr>
-<tr>
-<td><code>POST /api/sensor/calibrate</code></td>
-<td>start auto-generating thresholds for the room (returns instantly — see Calibrating below)</td>
-</tr>
-<tr>
-<td><code>GET /api/sensor/calibrate/progress</code></td>
-<td>live status of a run started above: <code>running</code>, <code>done</code>, <code>percent</code>, and once done <code>ok</code>/<code>interference</code></td>
-</tr>
-<tr>
-<td><code>POST /api/sensor/autogain</code></td>
-<td>correct a saturated front-end</td>
-</tr>
-</tbody>
-</table>
-<p>Gates are ~0.7 m distance slices, gate 0 nearest — but the sensor's own
-supported range tops out at <strong>10.0 m</strong> (the app clamps the max-distance slider
-there, and gate labels beyond it read "beyond 10.0m range" rather than a real
-number). Gate rows beyond the currently-configured max distance are shown
-dimmed in the app — the radar always measures its full physical range
-regardless of that setting, but only uses gates inside it when deciding
-moving/still/presence, so a dimmed gate's threshold has no effect right now.</p>
-<p>Each gate has a motion threshold (moving targets) and a micro threshold
-(still / breathing), both <strong>0–95 dB</strong> — matches the sensor's own documented
-parameter range exactly. Presence-based auto-dim ("dim when empty") is
-on the same screen. See the standalone
-<a href="https://github.com/g0urav2410/LD2402">LD2402</a> library for the protocol.</p>
-<p><strong>Gate 15 "quirk" — actually wasn't the sensor's bug at all.</strong> Long believed
-to be a genuine LD2402 firmware bug (v3.3.5) reported to Hi-Link at
-https://ask.hlktech.net/questions/10010000000000503, with a workaround
-(set, read back, set again, exit config without the normal save command)
-that was empirically verified but never fully understood. Direct protocol
-testing later found the real cause: exiting config mode alone persists
-every parameter to the sensor's flash — the explicit save command
-(<code>0x00FD</code>) isn't needed for <em>any</em> gate, and the official Hi-Link config
-tool, captured live via a MITM serial relay, never sends it either. Our own
-driver's habit of sending it anyway was the actual bug; gate 15 wasn't
-special, it just happened to be the one gate someone had tried a
-workaround-without-save on and found it worked. The save command and the
-gate-15-specific workaround are both removed now — every gate, including
-15, just uses the normal set-then-exit-config path like everything else.</p>
-<p><strong>Per-gate tuning (Settings → Presence sensor)</strong> — one card handles both
-viewing and adjusting:</p>
-<ol>
-<li><strong>"Show live gate signal"</strong> turns Full data on (if it wasn't already) and
-   loads the 16 gates' current thresholds in one step.</li>
-<li>Opens <strong>view-only</strong>: live signal bars for every gate, with each threshold
-   shown as a marker on the bar (visible, not draggable) — safe to just look
-   without risk of nudging a value by accident.</li>
-<li>An <strong>Edit</strong> switch in the same section unlocks dragging the markers, and
-   reveals <strong>Save this gate</strong> (writes just that one gate, via
-   <code>/api/sensor/gate</code>) and a bulk <strong>Save to sensor</strong> for everything changed.
-   Both are disabled/hidden once there's nothing unsaved to write.</li>
-</ol>
-<p><strong>Apply vs. Save to sensor</strong>, for the separate <strong>Range &amp; timing</strong> card (max
-distance, disappearance delay): Apply sends the value live (the sensor's RAM)
-so it's in effect immediately, but reverts if the sensor module itself loses
-power. Save to sensor additionally commits it to the sensor's own flash, so it
-survives that. This distinction is the sensor firmware's own design (flash has
-limited write cycles) — the <strong>Full data</strong> toggle doesn't have this split
-because the ESP always persists that one flag itself, regardless.</p>
-<h3 id="calibrating">Calibrating</h3>
-<p><strong>Auto-calibrate</strong> (Settings → Presence sensor) generates fresh thresholds for
-the room the clock is actually in. It can take <strong>up to two minutes</strong> — the
-sensor's own datasheet gives no fixed duration, since it depends on the room —
-and <strong>the room needs to stay clear of movement</strong> while it runs, or the result
-may be reported as affected by interference (the app will say which ~0.7 m
-gate). If it stops before reaching 100%, retry once the room's quiet; a
-result stuck partway despite a quiet room can mean the sensor's UART link is
-unreliable — check the wiring. The app shows a live <code>Calibrating… N%</code> while it
-runs, and it no longer freezes the rest of the clock — the display keeps
-ticking, and other API calls (Home screen, Device log) keep working
-throughout. The one thing that does stay stale during a run is the sensor's
-own presence/moving/distance data, unavoidably — it's not streaming normal
-readings while it's in config mode calibrating.</p>
-<p><strong>Auto-gain</strong> corrects a saturated front-end (typically needed once, if the
-sensor was mounted somewhere reflective) and finishes in a few seconds.</p>
-<p>Neither one blocks the API any more. The web server is asynchronous and the
-sensor exchange runs in the firmware's main loop, so the clock keeps answering
-requests and keeps its display ticking throughout. A second request that needs
-the sensor while one is already in progress gets <strong><code>409 sensor busy</code></strong> — a
-"try again shortly", not a failure.</p>
-<hr>
 <h2 id="updating-firmware">Updating firmware</h2>
 <p>Easiest way is <strong>Settings → Device → Firmware update</strong> in the app: pick the
 <code>.bin</code> and it uploads with a progress bar.</p>
 <p>Over the air from a terminal, no cable:</p>
-<pre><code>cd firmware_pio
+<pre><code>cd firmware
 pio run
 M=$(md5sum .pio/build/d1_mini/firmware.bin | cut -d' ' -f1)
 curl -u &quot;admin:&lt;pin&gt;&quot; -F &quot;md5=$M&quot;      -F &quot;image=@.pio/build/d1_mini/firmware.bin&quot; http://&lt;clock-ip&gt;/update
@@ -1022,16 +939,15 @@ is set. An interrupted upload leaves the old firmware intact.</p>
 what actually reached its flash and refuses to install a mismatch, replying
 <code>Update Failed (error 7)</code> and staying on the firmware it's already running.
 Without it a corrupted transfer can be installed and leave the clock unbootable,
-recoverable only over USB — which, with the sensor connected, means unplugging
-the sensor first. The app always sends it.</p>
+recoverable only over USB. The app always sends it.</p>
 <p>Note the file field is <strong><code>image</code></strong>; the app sends <code>firmware</code>. Either works — the
 server takes whichever file part it's given.</p>
 <p><strong>Don't update during a power cut, and this is not paranoia.</strong> After the upload
 finishes and the clock replies "Update Success! Rebooting...", its bootloader
 still has to copy the new image into place on the next boot. Losing power during
 those couple of seconds leaves a partial image and a clock that boots to a dark
-display and no network — recovered only by USB reflash (sensor disconnected
-first). This has happened once, in exactly that way.</p>
+display and no network — recovered only by USB reflash. This has happened once,
+in exactly that way.</p>
 <p>The <code>md5</code> field does <strong>not</strong> protect against this. It verifies what arrived over
 the network, and that part was fine; the damage happens afterwards, during the
 bootloader's own write. Nothing in firmware can close that window. If mains
@@ -1041,18 +957,8 @@ your settings survive regardless, since a reflash doesn't erase the filesystem.<
 <h2 id="backup-and-restore">Backup and restore</h2>
 <p><strong>Settings → Device → Backup &amp; restore.</strong> <em>Back up</em> writes every setting to a
 <code>.json</code> file you choose a location for; <em>Restore</em> reads one back.</p>
-<p>It covers the clock's own settings <strong>and the sensor's</strong>: range, disappearance
-delay, and all 32 per-gate thresholds. The sensor half matters most — those live
-in the sensor's own flash, they take the longest to tune by hand, and a single
-auto-calibration run with someone moving in the room can undo them in under a
-minute.</p>
-<p>Restoring the sensor thresholds writes all 32 in one session and takes about six
-seconds, which is normal.</p>
 <p><strong>Not included:</strong> the WiFi password and the API PIN. The clock never returns
 those from its API, so a backup file is safe to keep or send to yourself.</p>
-<p>If the sensor is busy (mid-calibration) or unplugged when you back up, the clock
-settings are still saved and the file simply says the sensor part is missing —
-rather than failing outright.</p>
 <hr>
 <h3 id="leading-zero-on-minutes">Leading zero on minutes</h3>
 <p><strong>Settings → Appearance → Leading zero on minutes.</strong> Off (the default), five past

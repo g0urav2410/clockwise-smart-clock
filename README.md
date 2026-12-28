@@ -1,183 +1,120 @@
 # Clockwise
 
-**A smart-clock brain for a 7-segment wall clock.** Clockwise replaces the guts
-of a cheap wall clock with a Wemos **D1 Mini (ESP8266)**, turning a dumb display
-into a network clock with automatic time, adaptive brightness, presence sensing,
-a phone app, and full Home Assistant integration — all running **locally**, no
-cloud.
+**I took the brain out of a shop-bought wall clock and gave it a new one.**
 
-Built and proven on the **Ajanta Quartz OLC-501**, and a clean reference for any
-ESP 7-segment clock. Support for more boards is planned.
+An Ajanta OLC-501 LED wall clock, no schematic, an unmarked chip in charge.
+Clockwise replaces that chip with a D1 Mini (ESP8266), so the clock sets itself,
+follows the sun, and answers to a phone and Home Assistant. Everything runs
+locally: no cloud, no account.
 
-> ### ⚡ [Flash it from your browser →](https://g0urav2410.github.io/clockwise-smart-clock/)
-> No toolchain needed — plug in a D1 Mini and flash from Chrome/Edge. The same
-> site hosts the full docs.
+![The clock face showing the time, weekday and full date](docs/images/15-clock-face.jpg)
+
+Built in summer 2026 and still running today.
+
+**[Read how it was done →](hardware/HOW_WE_DECODED_THE_CLOCK.md)** ·
+[Manual](MANUAL.md) · [Home Assistant](homeassistant/README.md)
+
+---
+
+## The build
+
+| | |
+|---|---|
+| ![The original board](docs/images/02-original-board.jpg) | **1. Open it up.** Seven identical driver chips, one unmarked microcontroller, no documentation. |
+| ![Notebook page with the goal and first pinouts](docs/images/notes-1-goal-mcu-rtc.jpg) | **2. Trace it by hand.** Every control line and voltage goes in a notebook while the original chip still works. |
+| ![Thin wires from the D1 Mini to the driver chips](docs/images/09-wiring-the-driver-chain.jpg) | **3. Take over.** Cut the old chip out of the chain and wire the D1 Mini in its place. |
+| ![Handwritten segment map](docs/images/notes-4-time-date-segment-map.jpg) | **4. Map it.** Light each of the 112 outputs in turn and write down what comes on. |
+| ![LEDs lit on the bare board](docs/images/12-it-lives.jpg) | **5. Alive.** The original board, running new code. |
+| ![Scrambled digits](docs/images/14-random-segments-fault.gif) | **6. Break it.** Random segments, several weekdays at once. The code was fine; cold solder joints on the driver chips were not. |
+| ![Final wiring](docs/images/13-esp8266-final-wiring.jpg) | **7. Finish it.** Chips reflowed, wiring tidied, case closed. |
+
+---
+
+## The app
+
+<p>
+  <img src="docs/images/app-home.png" width="250" alt="Home screen with a live copy of the clock face">
+  <img src="docs/images/app-automations.png" width="250" alt="Brightness following the sun">
+  <img src="docs/images/app-display-tuning.png" width="250" alt="Display tuning">
+</p>
 
 ---
 
 ## Features
 
-- 🕐 **Always-right time** — WiFi + NTP, with an **SD3078 RTC** keeping time
-  through power cuts. Location-aware, handles daylight saving itself.
-- 🔆 **Adaptive brightness** — three modes: **Manual**, **Schedule** (day/night),
-  and **Sun** (ramps with real sunrise/sunset for your location).
-- 👋 **Presence sensing** — an **HLK-LD2402 24 GHz mmWave radar** reports
-  presence, motion vs. still, and distance. Optional **dim-when-empty**.
-- 📶 **Easy setup** — first boot opens a **captive-portal** WiFi setup page (scan,
-  pick network, set an optional PIN, timezone auto-detected in the browser).
-- 📱 **Companion app** — a Flutter app (Android) with a native clock-face
-  widget (matches the HA card pixel-for-pixel), full control, and sensor tuning.
-- 🏠 **Home Assistant** — MQTT **auto-discovery** builds the whole device; plus an
-  optional custom **Lovelace card** that recreates the 7-segment face live.
-- 🩺 **Device health & debug tools** — free memory/loop-rate/reset-cause in the
-  app, an optional scheduled restart, and a small event log + debug console
-  over WiFi (no USB cable needed).
-- 🔒 **Secured** — PIN-protected HTTP API, authenticated **OTA** updates that
-  verify the firmware's checksum and refuse a corrupted upload.
-- 💾 **Backup & restore** — save every setting, *including the sensor's 32
-  per-gate thresholds*, to a file and put it back in one tap.
-- 💡 Logo LED, physical reset button (WiFi reset / factory reset), and more.
-
----
-
-## How it works
-
-The original clock is a 7-segment LED display driven by shift-register LED
-drivers. Clockwise drives those drivers directly from the D1 Mini (serial data +
-latch) and controls overall brightness with a PWM signal on the drivers'
-output-enable (OE) pin. An SD3078 RTC on I²C keeps time; the mmWave radar sits on
-the hardware UART. Everything — scheduling, sun math, the web API, MQTT — runs on
-the ESP8266 itself, so the clock keeps working even if your network or Home
-Assistant is down.
-
-**[How we decoded the clock](hardware/HOW_WE_DECODED_THE_CLOCK.md)** — no
-schematic, no datasheet for the original chip, and no documentation. How the
-display was worked out anyway: identifying the driver chips, mapping all 112 LED
-outputs one at a time, the I2C trick that avoided a level shifter, and the two
-bugs that looked like software but turned out to be power.
-
-See [`hardware/`](hardware/) for the raw investigation log and segment map.
-
----
-
-## Repository layout
-
-| Folder | What's inside |
-|---|---|
-| [`firmware/`](firmware/) | The ESP8266 firmware (PlatformIO). This is what runs on the clock. |
-| [`app/`](app/) | The Flutter companion app. |
-| [`homeassistant/`](homeassistant/) | The custom Lovelace card + a Home Assistant setup guide. |
-| [`hardware/`](hardware/) | [How we decoded the clock](hardware/HOW_WE_DECODED_THE_CLOCK.md), the raw reverse-engineering log, and the segment map. |
-| [`MANUAL.md`](MANUAL.md) | End-user manual (setup, everyday use, troubleshooting). |
-
-The mmWave driver is its own reusable library:
-**[LD2402](https://github.com/g0urav2410/LD2402)**.
+- **Always right.** Internet time, with a battery-backed clock chip through power
+  cuts. Daylight saving is handled on the device.
+- **Brightness that makes sense.** Manual, a day/night schedule, or following the
+  real sunrise and sunset where you live.
+- **Phone app.** Finds the clock by itself and controls everything.
+- **Home Assistant.** Appears automatically over MQTT, with an optional card that
+  copies the clock face. Another sensor in the house can set the minimum brightness.
+- **Safe updates.** Over WiFi, PIN-protected, and a corrupted file is refused.
+- **Easy setup.** Join the clock's own WiFi, pick your network, done.
+- **Backup and restore**, a health screen, an event log, and a physical reset button.
 
 ---
 
 ## Hardware
 
-**Core parts**
-
-- Ajanta Quartz **OLC-501** clock (the donor display)
-- **Wemos D1 Mini** (ESP8266)
-- **SD3078** RTC module (I²C)
-- **HLK-LD2402** 24 GHz mmWave presence sensor (optional)
-- A 5 V supply; the D1 Mini runs off its onboard regulator (feed 5 V to Vin)
-
-**Pin map** (from [`firmware/src/main.cpp`](firmware/src/main.cpp))
+- Ajanta Quartz **OLC-501** clock (board marked `OLC-501 SMD V5.3`)
+- **Wemos D1 Mini** (ESP8266), powered from the clock's 5 V input through its own
+  regulator
+- The clock's own **7 × TC5020EJ** LED drivers and **SD3078** clock chip, both reused
 
 | Signal | D1 Mini pin | GPIO |
 |---|---|---|
 | LED driver data (SDI) | D7 | 13 |
 | LED driver clock (CLK) | D6 | 12 |
 | LED driver latch (LE) | D1 | 5 |
-| LED driver brightness (OE, PWM) | D5 | 14 |
-| RTC I²C data (SDA) | D3 | 0 |
-| RTC I²C clock (SCL) | D4 | 2 |
-| Reset button (hold to reset WiFi/factory) | D2 | 4 |
-| mmWave radar | hardware UART | TX/RX (1/3) |
+| Brightness (OE, PWM) | D5 | 14 |
+| Clock chip SDA | D3 | 0 |
+| Clock chip SCL | D4 | 2 |
+| Reset button | D2 | 4 |
+
+There is also an [ESP32-C3 version](firmware_c3/), which makes the brightness
+signal in hardware and can roll back a bad update.
 
 ---
 
-## Build & flash the firmware
+## Build and flash
 
-Uses [PlatformIO](https://platformio.org/).
+Firmware, with [PlatformIO](https://platformio.org/):
 
 ```bash
 cd firmware
-pio run                 # build
-pio run -t upload       # flash over USB
+pio run -t upload
 ```
 
-> **Disconnect the presence sensor before flashing over USB.** It shares the
-> ESP8266's only UART with the USB-serial chip, and once it's streaming it
-> garbles the uploader's handshake — the board enters its bootloader and then
-> times out. Pull the sensor's power (or just its **T** wire) and reconnect
-> afterwards. With the sensor attached, OTA is the only way to flash.
+Then join the **`Clockwise`** WiFi network and follow the setup page. Later
+updates go over WiFi, from the app.
 
-After the first flash, connect to the **`Clockwise`** WiFi network the clock
-broadcasts and follow the setup page to join your WiFi and set an optional PIN.
-
-Later updates go over the air (OTA) from the app, or with `curl` — see the
-manual. OTA verifies the firmware's MD5 and refuses a corrupted upload rather
-than installing it, so a bad transfer leaves the clock on its working build.
-
----
-
-## The app
-
-An Android app built with [Flutter](https://flutter.dev/).
-
-> **[⬇ Download the latest APK](https://github.com/g0urav2410/clockwise-smart-clock/releases)**
-> — or build it yourself:
+App, with [Flutter](https://flutter.dev/):
 
 ```bash
 cd app
-flutter pub get
-flutter build apk --release      # output in build/app/outputs/flutter-apk/
+flutter build apk --release
 ```
 
-It auto-discovers the clock on your network. Full control lives here: brightness
-modes, location/timezone, the presence sensor and its per-gate tuning, MQTT, and
-display tuning.
+---
+
+## What's in here
+
+| Folder | |
+|---|---|
+| [`hardware/`](hardware/) | [The build story](hardware/HOW_WE_DECODED_THE_CLOCK.md), the [raw investigation log](hardware/REVERSE_ENGINEERING.md) and the [segment map](hardware/SEGMENT_MAP.md) |
+| [`firmware/`](firmware/) | ESP8266 firmware |
+| [`firmware_c3/`](firmware_c3/) | ESP32-C3 firmware (ESP-IDF) |
+| [`app/`](app/) | Flutter app |
+| [`homeassistant/`](homeassistant/) | Clock-face card and setup guide |
+
+The radar presence sensor that was once part of this clock is now its own
+library, **[LD2402](https://github.com/g0urav2410/LD2402)**.
 
 ---
 
-## Home Assistant
+## License and credits
 
-The clock speaks MQTT with **auto-discovery**, so Home Assistant builds the whole
-device by itself — no YAML. There's also an optional custom card that recreates
-the 7-segment face with live controls.
-
-Full instructions: [`homeassistant/README.md`](homeassistant/README.md).
-
----
-
-## Roadmap
-
-What's next, roughly in order:
-
-- [ ] **LDR light sensor** — a full ambient-light brightness mode, plus a
-  "don't dim below this floor" option for Sun mode.
-- [ ] **Real photos** — the finished clock, the opened case/wiring, and a short
-  demo video/GIF.
-- [ ] **A wiring diagram** — a visual version of the pin map above.
-- [ ] **A step-by-step build guide** — turning the raw
-  [reverse-engineering log](hardware/REVERSE_ENGINEERING.md) into an actual
-  "do this yourself" walkthrough, backed by the photos above.
-- [ ] **A bill of materials** — one clear parts list with sourcing.
-- [ ] **App & Home Assistant card screenshots** in their respective guides.
-- [ ] **A CHANGELOG** tracking what shipped in each [release](https://github.com/g0urav2410/clockwise-smart-clock/releases).
-- [ ] **Support for other boards / reduced-feature builds** (e.g. no radar) —
-  the clock reporting its capabilities so the app adapts automatically.
-
-Have a clock, board, or feature you'd like supported? Open an issue.
-
----
-
-## License & credits
-
-- Firmware, app, and docs: **GPL v3** — see [LICENSE](LICENSE).
-- Timezone/location data from **GeoNames** (geonames.org), licensed CC BY 4.0.
-- "Ajanta OLC-501" is used only as a hardware descriptor; not affiliated.
+[GPL v3](LICENSE). City and timezone data from [GeoNames](https://www.geonames.org/),
+CC BY 4.0. "Ajanta" and "OLC-501" only describe the clock being modified; this is an
+independent hobby project, not connected to its maker.

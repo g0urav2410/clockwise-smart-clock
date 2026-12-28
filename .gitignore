@@ -7,7 +7,7 @@ Thumbs.db
 
 # Flutter / Dart
 app/.dart_tool/
-app/.flutter-plugin-dependencies
+app/.flutter-plugins-dependencies
 app/build/
 app/android/.gradle/
 app/android/local.properties
@@ -23,7 +23,7 @@ app/.idea/
 !.vscode/extensions.json
 
 # per-machine state written by tools_fake_sun.py
-firmware_pio/tools_fake_sun_saved.json
+firmware/tools_fake_sun_saved.json
 
 # gen_regions.py inputs -- fetched on demand, see its docstring
 tools/cities15000.*

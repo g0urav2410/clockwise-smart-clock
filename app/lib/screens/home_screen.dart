@@ -139,11 +139,6 @@ class HomeScreen extends StatelessWidget {
               crossAxisSpacing: 8,
               childAspectRatio: 2.6,
               children: [
-                StatChip(
-                  value: ctl.state?.presence == true ? 'Detected' : 'Clear',
-                  label: 'PRESENCE',
-                  valueColor: ctl.state?.presence == true ? c.presence : null,
-                ),
                 // The word, not the number. A chip this size has room for one
                 // thing, and "Good" is readable at a glance in a way that
                 // "-43 dBm" is not -- the dBm figure is still on the device
@@ -303,7 +298,15 @@ class _ClockTimeCardState extends State<_ClockTimeCard> {
     // one. On the hour (minute 0), both minute digits go dark, same as the
     // real clock face.
     final minuteVal = int.tryParse(tParts.length > 1 ? tParts[1] : '0') ?? 0;
-    final minuteStr = minuteVal == 0 ? '  ' : (minuteVal < 10 ? '$minuteVal ' : '$minuteVal');
+    // Mirrors firmware's cfg.zeroPadMin exactly (only the minutes side can do
+    // this -- the hour's tens digit is a half-digit wired for "1" alone, so
+    // it can never show a real "0"). Without reading this setting, the app's
+    // own face preview silently disagreed with the physical clock whenever
+    // "Leading zero on minutes" was turned on.
+    final zeroPad = ctl.config?.zeroPad ?? false;
+    final minuteStr = zeroPad
+        ? minuteVal.toString().padLeft(2, '0')
+        : (minuteVal == 0 ? '  ' : (minuteVal < 10 ? '$minuteVal ' : '$minuteVal'));
 
     // date is "YYYY-MM-DD"; the face shows D / M(no leading zero) / Y, same
     // split the HA card does.

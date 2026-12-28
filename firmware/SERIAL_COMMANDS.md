@@ -1,15 +1,8 @@
 # Serial commands
 
-> **⚠️ Off by default (2026-07-22), behind a toggle.** The hardware UART is
-> normally the HLK-LD2402 radar's; the sensor's binary data would be misread as
-> these commands (it blanked the display). Everything here is now done through
-> the app / `/api/*` and OTA instead. To use this console, enable
-> **Settings → Presence sensor → USB serial debug** (`serialDebug`) and unplug
-> the sensor — the console wakes ~2 s after its stream stops. With the sensor
-> plugged in the console stays asleep and these commands never fire. USB
-> *flashing* is unaffected either way. See MANUAL.md for the toggle's behaviour.
-
-Connect at 115200 baud. The full list also prints once at boot.
+Connect at 115200 baud. The full list also prints once at boot. Everyday use
+goes through the app / `/api/*` and OTA instead; this console is for bench
+work and repairs.
 
 ## Debug / testing tools
 
@@ -20,7 +13,7 @@ just leftovers from initial bring-up.
 |---|---|
 | `number` (e.g. `42`) | Light exactly one of the 112 raw LED outputs, all others dark. Verify a single segment/wire is soldered and mapped correctly. |
 | `n` / `p` | Step the "one output" selection forward/backward. Walk the whole chain without retyping numbers. |
-| `cN` (N = 0–6) | Light chip N's even-numbered outputs, **adding** to whatever's already lit. Combine chips (`x`, then `c2`, `c3`, `c6`, ...) to check for cross-chip interaction issues — this is how the [ghosting bug](../firmware/GHOSTING_TEST_GUIDE.pdf) was isolated to chips 2/3/6. |
+| `cN` (N = 0–6) | Light chip N's even-numbered outputs, **adding** to whatever's already lit. Combine chips (`x`, then `c2`, `c3`, `c6`, ...) to check for cross-chip interaction issues — this is how the [ghosting bug](../hardware/GHOSTING_TEST_GUIDE.pdf) was isolated to chips 2/3/6. |
 | `x` | Clear the manual test frame (all outputs dark). |
 | `r` | Leave manual test mode, resume the live clock display. |
 | `fNNN` | Set the OE PWM (brightness) frequency live, 100–40000 Hz. For retesting brightness/flicker behavior if the hardware changes. |
@@ -38,12 +31,8 @@ Everyday controls, not just for testing.
 | `t` | Print the RTC's decoded date/time (human-readable), plus both the RTC's own and the calculated day-of-week for comparison. |
 | `+` / `-` | Brightness up/down (1% steps below 10%, 5% steps above). |
 | `g` | Toggle the logo LED independently of the date/month/year indicators. |
-| `m` | Toggle the mmWave presence feature on/off. |
 | `l` | Toggle the once-a-second clock tick log on/off (it's on by default and floods the monitor otherwise). |
 | `a <on> <off>` | Timing of the `no Con` WiFi-down notice, in seconds — e.g. `a 5 5` alternates 5s of the notice with 5s of the real date/year. Saved to flash. `a 0 0` turns the notice off entirely; an `off` of 0 leaves it up continuously while WiFi is down. Both accept 0–300. Re-entering the current values skips the write. |
-
-mmWave sensor text prints automatically as `[MM] ...` whenever the sensor
-sends data — no command needed.
 
 ## Day-of-week bug (2026-07-18)
 

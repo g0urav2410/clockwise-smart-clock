@@ -10,10 +10,10 @@ class SavedDevice {
   String? pin;
 
   /// What the user actually chose for this clock's location: the IANA zone
-  /// ("Asia/Kolkata") and a readable label ("Jammu and Kashmir, India").
+  /// ("Asia/Kolkata") and a readable label ("Kerala, India").
   ///
   /// Remembered rather than re-derived from the coordinates, because
-  /// re-deriving is wrong: the nearest zone anchor to Jammu is Kabul, so the
+  /// re-deriving is wrong: the nearest zone anchor to parts of north India is Kabul, so the
   /// clock got labelled Afghanistan and its sun curve drawn an hour out. The
   /// clock itself only stores a POSIX rule, which can't be mapped back to a
   /// zone name, so the app has to keep this. Null for a clock set up

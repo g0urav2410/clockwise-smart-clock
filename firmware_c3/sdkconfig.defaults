@@ -1,0 +1,57 @@
+# Defaults for the C3 port. Committed so both machines and a fresh clone
+# configure identically -- sdkconfig itself is generated and gitignored.
+
+CONFIG_IDF_TARGET="esp32c3"
+
+# Console over the built-in USB Serial/JTAG, not UART0. This is the whole
+# reason the shared-UART compromise disappears on this chip: UART0's pins stay
+# free for the LD2402 radar instead of being fought over with the debug console
+# the way they are on the ESP8266.
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+
+# 160 MHz. The display refresh and the radar's 165 ms engineering frames are
+# both comfortable at 80, but WiFi plus TLS is not, and the power difference
+# is irrelevant on a mains-powered clock.
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_160=y
+
+# The ESP8266 build kept tripping the watchdog whenever something blocked in
+# the wrong place. Here that should be a loud failure with a task name and a
+# backtrace, not a silent reset -- the whole point of moving to tasks is that
+# one task blocking must not be invisible.
+CONFIG_ESP_TASK_WDT_EN=y
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=10
+CONFIG_ESP_TASK_WDT_PANIC=y
+
+# Panic behaviour: print the backtrace and halt rather than rebooting into the
+# same crash. Change to CONFIG_ESP_SYSTEM_PANIC_PRINT_REBOOT once it's on a
+# wall and unattended.
+CONFIG_ESP_SYSTEM_PANIC_PRINT_HALT=y
+
+# Stack-overflow detection. Getting per-task stack sizes wrong is the classic
+# first mistake when moving from one big loop() to tasks, and canary mode makes
+# it say so instead of corrupting memory silently.
+CONFIG_FREERTOS_CHECK_STACKOVERFLOW_CANARY=y
+
+# Per-task runtime accounting, so CPU load is a measured number rather than a
+# guess. The ESP8266 had no scheduler to measure against -- loopHz stood in for
+# it -- so this is a capability of the new chip, not a port of old code. The
+# counters cost a timer read per context switch, which is nothing next to
+# being able to see which task is actually busy.
+CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
+CONFIG_FREERTOS_USE_TRACE_FACILITY=y
+CONFIG_FREERTOS_USE_STATS_FORMATTING_FUNCTIONS=y
+
+# Heap poisoning while bringing the port up. Costs a little speed and catches
+# use-after-free and buffer overruns at the point they happen. Worth turning
+# down to NONE for release builds.
+CONFIG_HEAP_POISONING_LIGHT=y
+
+# The ESP32-C3-MINI-1 carries 4 MB of in-package flash. The IDF default is 2 MB,
+# which silently won't fit the two OTA slots below.
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+
+# Filesystem for config, replacing the ESP8266's LittleFS. Partition table
+# below reserves the space.
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"

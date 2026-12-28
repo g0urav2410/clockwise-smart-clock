@@ -81,6 +81,13 @@ class DiscoveryService {
     try {
       final info = await ClockApi(host, timeout: timeout).info();
       if (info.chipId.isEmpty) return null;
+      // Anything that names itself as a different product is not a clock,
+      // however clock-shaped its /api/info looks. The subnet sweep probes
+      // every address on the LAN, so without this a sibling device built
+      // from this same codebase (Presently, the presence sensor) lands in
+      // the device list -- which is exactly what happened. Clockwise's own
+      // firmware sends no product field, so null means "yes, a clock".
+      if (info.product != null && info.product != 'clockwise') return null;
       return FoundClock(host, info);
     } catch (_) {
       return null;

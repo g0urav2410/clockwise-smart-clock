@@ -217,6 +217,11 @@ class _AutomationsScreenState extends State<AutomationsScreen> {
                 ],
               ),
             ),
+          // Only for the automatic modes. Manual mode is deliberately exempt in
+          // the firmware -- a floor that overrode your own slider would read as
+          // the slider being broken -- so showing the card there would promise
+          // something that doesn't happen.
+          if (cfg != null && mode != 0) _MinimumCard(cfg: cfg),
         ],
       ),
     );
@@ -242,6 +247,122 @@ class _AutomationsScreenState extends State<AutomationsScreen> {
         child: Text(text,
             style: TextStyle(fontSize: 10, color: c.muted, letterSpacing: 1.2)),
       );
+}
+
+/// The minimum-brightness floor: a level the automatic modes may not go below,
+/// driven from Home Assistant.
+///
+/// One way in, on purpose. This used to double as a fixed floor you could type
+/// a number into here, which was redundant — a fixed floor is exactly what the
+/// schedule's night level and sun mode's own night level already are. Worse,
+/// it made the toggle mean two different things, and a floor set by hand never
+/// expired, so the staleness protection quietly did not apply to it.
+///
+/// So the number is now a readout, not a field: it shows what Home Assistant
+/// last sent. The switch means "let Home Assistant steer this", and with
+/// nothing steering it the floor simply doesn't apply.
+class _MinimumCard extends StatelessWidget {
+  final ClockConfig cfg;
+  const _MinimumCard({required this.cfg});
+
+  @override
+  Widget build(BuildContext context) {
+    final ctl = context.watch<ClockController>();
+    final c = Theme.of(context).extension<ClockColors>()!;
+    final on = cfg.minEnabled;
+    final st = ctl.state;
+    final following = st?.minFollowing ?? false;
+    final stale = st?.minStale ?? false;
+    final active = on && following && !stale;
+
+    return GlassCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('Keep it readable',
+                      style: TextStyle(fontSize: 13, color: c.title)),
+                  const SizedBox(height: 2),
+                  // Says why you'd turn this on, not just what it does. The
+                  // mechanism ("a floor under the automatic modes") means
+                  // nothing on its own -- the reason to want one is that a
+                  // clock dimmed for a dark room is unreadable once the
+                  // room isn't dark.
+                  //
+                  // Three states, not two, because "on but nothing is
+                  // driving it" looks identical to "working" if you only
+                  // report the switch -- and that is the state a clock
+                  // lands in after every reboot.
+                  Text(
+                    !on
+                        ? 'Off — on a dark evening with the lights on, the '
+                            'clock can dim too far to read.'
+                        : active
+                            ? 'Following the room: won’t dim past '
+                                '${cfg.minPct}%.'
+                            : following
+                                ? 'Home Assistant has gone quiet. Ignoring the '
+                                    'floor until it sends a new one.'
+                                : 'Waiting for Home Assistant to send a level. '
+                                    'Nothing is holding the brightness up yet.',
+                    style: TextStyle(
+                        fontSize: 11, color: on && !active ? c.amber : c.muted),
+                  ),
+                ],
+              ),
+            ),
+            Switch(
+              value: on,
+              onChanged: ctl.isConnected
+                  ? (v) => ctl.patchConfig({'minEnabled': v})
+                  : null,
+            ),
+          ]),
+          if (on) ...[
+            Divider(color: c.divider, height: 22),
+            // A readout, not a control. Typing a number here would be a
+            // fixed floor, which the mode's own night level already is --
+            // and it would be overwritten by the next thing Home Assistant
+            // sends anyway, so offering it as a field was a lie.
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text('Level from Home Assistant',
+                    style: TextStyle(fontSize: 12, color: c.subtitle)),
+                Text(following ? '${cfg.minPct}%' : '—',
+                    style: TextStyle(
+                        fontSize: 13,
+                        color: active ? c.title : c.muted,
+                        fontFeatures: const [FontFeature.tabularFigures()])),
+              ],
+            ),
+            const SizedBox(height: 10),
+            // Worth saying plainly: the floor only lifts. Someone setting it
+            // to 80 and finding the clock still at 100 at midday has not hit
+            // a bug.
+            Row(children: [
+              Icon(Icons.info_outline, size: 14, color: c.muted),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  'Raises the dim end only — bright times are untouched. '
+                  'The clock has no light sensor: Home Assistant sends this '
+                  'level from one on another device, and if it stops sending '
+                  'for ${cfg.minStaleMin} min the clock goes back to the '
+                  'mode’s own night level.',
+                  style: TextStyle(fontSize: 11, color: c.muted),
+                ),
+              ),
+            ]),
+          ],
+        ],
+      ),
+    );
+  }
 }
 
 /// What the sun is doing right now, so sun mode isn't a black box.
@@ -276,7 +397,7 @@ class _SunStatusCard extends StatelessWidget {
     // Only the app's own preview curve needs a plain number -- the real clock
     // gets a full POSIX rule (cfg.tz) and resolves DST itself. Taken from the
     // zone the user actually chose, not guessed back from the coordinates:
-    // the nearest zone anchor to Jammu is Kabul, which drew this an hour out.
+    // the nearest zone anchor to parts of north India is Kabul, which drew this an hour out.
     final previewTz = ctl.previewTzHours;
     final facts = SunMath.dayFacts(
         lat: cfg.lat, lon: cfg.lon, tzHours: previewTz);

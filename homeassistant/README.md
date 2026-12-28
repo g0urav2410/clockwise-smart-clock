@@ -5,9 +5,6 @@ whole device by itself — no YAML for the entities. This folder adds an optiona
 custom **card** that recreates the clock's 7-segment face with live data and
 controls.
 
-> `clock_helpers.yaml` here is the **old** manual-helper approach and is now
-> **superseded** by auto-discovery — you don't need it. Kept only for reference.
-
 ---
 
 ## 1. One-time setup
@@ -16,21 +13,18 @@ controls.
    (Settings → Add-ons → Add-on store → Mosquitto broker → Install → Start).
 2. **MQTT integration** — Settings → Devices & Services → Add → **MQTT**
    (it usually auto-detects Mosquitto; accept the defaults).
-3. **Point the clock at it** — in the Clockwise app: Settings → **MQTT / Home
-   Assistant** → enter Home Assistant's **IP address**, port **1883**, and the
-   Mosquitto username/password if you set one → Save. (Leave the login blank if
-   your broker allows anonymous connections.)
+3. **Point the clock at it** — in the Clockwise app: Settings → Advanced → MQTT
+   → enter Home Assistant's **IP address**, port **1883**, and the Mosquitto
+   username/password if you set one → Save.
 
 Within a few seconds a **Clockwise** device appears under
 Settings → Devices & Services → MQTT, with all the entities:
 
 | Entity | |
 |---|---|
-| `binary_sensor.clockwise_presence` / `_moving` / `_still` | radar |
-| `sensor.clockwise_distance` | metres |
 | `number.clockwise_brightness` | 0–100 |
 | `select.clockwise_mode` | manual / schedule / sun |
-| `switch.clockwise_logo` / `_dim` | logo LED, dim-when-empty |
+| `switch.clockwise_logo` | logo LED |
 | `button.clockwise_sync` / `_reboot` | |
 | `sensor.clockwise_rssi` / `_uptime` / `_freeheap` / `_resetreason` / `_online` | diagnostics |
 | `sensor.clockwise_time` / `_date` / `_dow` | what the display shows (for the card) |

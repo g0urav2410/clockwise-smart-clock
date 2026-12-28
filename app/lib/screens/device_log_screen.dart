@@ -5,7 +5,7 @@ import '../services/clock_api.dart';
 import '../services/clock_controller.dart';
 import '../theme/app_theme.dart';
 
-// This screen is shared between the ESP8266 build (firmware_pio) and the
+// This screen is shared between the ESP8266 build (firmware) and the
 // ESP32-C3 build (firmware_c3), which implement genuinely different debug
 // command sets. See ClockInfo.isC3 for how they're told apart. Getting this
 // wrong once already shipped the ESP8266's entire command reference to C3
@@ -28,7 +28,7 @@ bool _isC3(ClockController ctl) => ctl.info?.isC3 ?? false;
 /// checked cmd[0] alone, which flagged "net" as risky (it starts with the
 /// same letter as the manual-step command 'n') even though it's a read-only
 /// WiFi status query that never touches the display -- the C3's word
-/// commands (help/heap/tasks/radar/net/version) don't exist on the ESP8266,
+/// commands (help/heap/tasks/net/version) don't exist on the ESP8266,
 /// where every command is a single character and this collision couldn't
 /// happen, so it went unnoticed until the C3 diagnostics were added.
 bool _isRiskyCmd(String cmd, bool isC3) {
@@ -52,7 +52,7 @@ bool _entersManualMode(String cmd, bool isC3) {
   return c == 'x' || c == 'n' || c == 'p';
 }
 
-// ESP8266 (firmware_pio/src/main.cpp's runDebugCmd()) -- split by whether the
+// ESP8266 (firmware/src/main.cpp's runDebugCmd()) -- split by whether the
 // firmware actually writes the effect to flash or the RTC's battery-backed
 // registers (survives a reboot/power cycle), vs living only in RAM for the
 // current boot. g/a/f call saveConfig(), w/u write the RTC directly;
@@ -94,7 +94,6 @@ const _c3TemporaryCommands = [
   ('help', 'List available commands', 'help'),
   ('heap', 'Free / largest-block / minimum-ever heap', 'heap'),
   ('tasks', 'Number of FreeRTOS tasks running', 'tasks'),
-  ('radar', 'Radar connection/presence/distance snapshot', 'radar'),
   ('net', 'WiFi connection/IP/RSSI snapshot', 'net'),
   ('version', 'Running firmware version', 'version'),
   ('s', 'NTP sync now', 's'),
@@ -366,7 +365,7 @@ class _DeviceLogScreenState extends State<DeviceLogScreen> {
                     style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
                     decoration: InputDecoration(
                       hintText: _isC3(ctl)
-                          ? 'command, e.g. heap, radar, 42'
+                          ? 'command, e.g. heap, tasks, 42'
                           : 'command, e.g. s, t, f3000, u 2026 7 24 16 30 0',
                       hintStyle: TextStyle(fontSize: 11, color: c.muted),
                       isDense: true,

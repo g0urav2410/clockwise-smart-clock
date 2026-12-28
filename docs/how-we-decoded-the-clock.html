@@ -36,6 +36,10 @@ match no public datasheet, seven unknown 24-pin chips, four MOSFETs, and a
 real-time clock.</p>
 <p>The goal was total replacement: rip out the original brain, put an ESP8266 in
 its place, and drive every LED ourselves.</p>
+<p><img loading="lazy" alt="The untouched OLC-501 board: seven driver chips spread between the LEDs, with the regulator in the middle" src="images/02-original-board.jpg"></p>
+<p><img loading="lazy" alt="The unmarked 24-pin microcontroller next to its programming header, with the SD3078 clock chip on the right" src="images/04-mcu-and-rtc.jpg"></p>
+<p>Page 1 of the notebook, written before anything was unsoldered:</p>
+<p><img loading="lazy" alt="Handwritten page: the goal, the unlabelled MCU with the few pins identified so far, and the RTC pinout" src="images/notes-1-goal-mcu-rtc.jpg"></p>
 <p>Which meant first understanding a board nobody had documented.</p>
 <hr>
 <h2 id="rule-one-capture-everything-before-you-break-anything">Rule one: capture everything before you break anything</h2>
@@ -51,6 +55,7 @@ pins did what.</p>
 <li>a photograph and pin-by-pin map of the MCU itself</li>
 <li>logic levels confirmed (did we need a level shifter? no, as it turned out)</li>
 </ul>
+<p><img loading="lazy" alt="Handwritten map of the MCU footprint, drawn from the copper side, with each traced signal labelled" src="images/notes-6-mcu-footprint.jpg"></p>
 <p><strong>It's tempting to start by desoldering.</strong> Everything after that point is easier
 with the original still running beside you.</p>
 <hr>
@@ -58,6 +63,8 @@ with the original still running beside you.</p>
 <p>The seven mystery chips turned out to be <strong>TC5020EJ</strong> constant-current LED
 drivers — 16 outputs each, <strong>112 outputs in total</strong>, daisy-chained as shift
 registers.</p>
+<p><img loading="lazy" alt="Close-up of one TC5020EJ LED driver with its current-setting resistor" src="images/03-led-driver-tc5020ej.jpg"></p>
+<p><img loading="lazy" alt="Handwritten TC5020EJ pinout: 16 constant-current outputs, data, clock, latch and output enable" src="images/notes-2-led-driver-pinout.jpg"></p>
 <p>Finding the real datasheet mattered enormously. It gave us the pinout, and more
 importantly the <strong>latch behaviour</strong>: <code>LE</code> high makes the shift register
 transparent to the outputs, <code>LE</code> low holds them. So the sequence is: shift 112
@@ -99,6 +106,7 @@ out.</p>
 </table>
 <p>Clock and latch are shared across all seven chips. Cut those three, wire the ESP
 in their place, and the display belongs to you.</p>
+<p><img loading="lazy" alt="The D1 Mini lying on the board with hair-thin wires running to the driver chips" src="images/09-wiring-the-driver-chain.jpg"></p>
 <hr>
 <h2 id="mapping-112-outputs-to-actual-leds">Mapping 112 outputs to actual LEDs</h2>
 <p>Knowing you can light output 47 doesn't tell you <em>which</em> segment output 47 is.
@@ -107,6 +115,12 @@ the PCB's convenience, not human logic.</p>
 <p>So we didn't guess. We wrote a <strong>walking-bit test</strong>: light exactly one output,
 look at the clock, write down what lit, advance.</p>
 <p>112 times.</p>
+<p><img loading="lazy" alt="LEDs lit across the bare board with the D1 Mini in control" src="images/12-it-lives.jpg"></p>
+<p>Each result went straight into the notebook. First which chip owns which digits,
+then the output number of every single segment:</p>
+<p><img loading="lazy" alt="Handwritten list: chips 1 to 7 and the part of the display each one drives" src="images/notes-3-chip-to-digit-map.jpg"></p>
+<p><img loading="lazy" alt="Handwritten segment map for hours, minutes, date, month and days, with an output number on every segment" src="images/notes-4-time-date-segment-map.jpg"></p>
+<p><img loading="lazy" alt="Handwritten segment map for the year digits" src="images/notes-5-year-segment-map.jpg"></p>
 <p>The result is <a href="segment-map.html">SEGMENT_MAP.md</a>, and it's the reason the firmware
 can render anything at all. Tedious, and completely reliable — which beats
 clever and wrong.</p>
@@ -118,6 +132,8 @@ in the stream. The walking-bit test answers both as a side effect.</p>
 <p>Both supply rails <strong>sag under load</strong> — the input drops about a volt between a
 dim display and a bright one. That matters, because an ESP8266 briefly pulls
 ~300mA when its WiFi transmits, and hanging that off a soft rail causes resets.</p>
+<p><img loading="lazy" alt="The board’s original voltage regulator" src="images/05-voltage-regulator.jpg"></p>
+<p><img loading="lazy" alt="Handwritten page: perfboard layout, the note that 5V drops to 4.2V at full brightness, and the ESP8266 pin assignments" src="images/notes-7-perfboard-and-pinout.jpg"></p>
 <p>Two findings shaped the whole build:</p>
 <p><strong>The regulator's output follows its sagging input.</strong> The logic rail measured
 ~3.97V dim and ~3.3V bright. Nothing was broken — the input was simply soft.</p>
@@ -153,6 +169,7 @@ pull-ups are connected to <em>is</em> the bus's high level.</p>
 3.3V — safe. The RTC still reads it fine, because its threshold for "high" is
 about 2.8V. The RTC keeps its original supply, nothing is moved, and two
 resistors solve it.</p>
+<p><img loading="lazy" alt="Wires tapped onto the legs of the RTC chip" src="images/07-tapping-the-rtc.jpg"></p>
 <hr>
 <h2 id="four-mosfets-and-a-surprise">Four MOSFETs, and a surprise</h2>
 <p>Four MOSFETs gate different parts of the display. Working out what each one did
@@ -166,11 +183,12 @@ on a permanently-powered rail, and its <strong>cathode is switched straight by a
 pin</strong> — ground-side blink control, entirely outside the shift-register chain.</p>
 <p>Which means after removing the MCU, the colon needs its own ESP pin. Miss that
 and everything works except the blinking colon, with no obvious reason why.</p>
+<p><img loading="lazy" alt="A transistor and two resistors soldered in mid-air to test switching the colon LEDs, with “Direct I/O driven” written on the board" src="images/08-transistor-test.jpg"></p>
 <p>A fourth MOSFET — labelled "CR" on the board — still has no known purpose.
 Toggling it changed nothing visible. Some things stay unexplained.</p>
 <hr>
-<h2 id="two-bugs-that-pretended-to-be-software">Two bugs that pretended to be software</h2>
-<p>Both of these cost real time by looking like firmware faults:</p>
+<h2 id="four-bugs-that-pretended-to-be-software">Four bugs that pretended to be software</h2>
+<p>All of these cost real time by looking like firmware faults:</p>
 <p><strong>Ghosting.</strong> The date, day and month digits showed faint light on segments that
 should have been dark, but only at low brightness. Not a rendering bug. Those
 three drivers share a rail gated by one MOSFET, and it couldn't supply the
@@ -183,8 +201,36 @@ problem.</p>
 like a crash. It was the LED load sagging the 5V rail to ~4.2V, below the
 external buck converter's minimum input, collapsing its output. Powering the ESP
 from its own onboard regulator fixed it permanently.</p>
+<p><strong>A faint pulsing in the LEDs.</strong> It appeared after a radar presence sensor was
+added to the clock. The first theory was timing: the ESP8266 makes its
+brightness signal in software, so perhaps the sensor's constant serial traffic
+was disturbing it. Then the same pulsing showed up on an ESP32-C3, which makes
+that signal in hardware and can't be disturbed that way. Theory dead. Cutting
+the sensor's power wire stopped it at once: the sensor's own current draw was
+rippling the supply. A capacitor near the ESP made no difference. In the end the
+sensor came off the clock altogether and became a project of its own.</p>
+<p><img loading="lazy" alt="The radar presence sensor fitted to the clock board" src="images/10-presence-sensor.jpg"></p>
+<p><strong>Random segments.</strong> The best one, because it was so convincingly wrong:</p>
+<p><img loading="lazy" alt="The clock showing scrambled digits and several weekdays at once" src="images/14-random-segments-fault.gif"></p>
+<p><em>(<a href="images/14-random-segments-fault.mp4">Full-quality video</a>)</em></p>
+<p>Segments switched themselves on and off and several weekdays lit together. The
+firmware only ever lights one weekday, so this could not be a logic bug.
+Meanwhile the ESP was perfectly healthy: WiFi up, no crash, and brightness still
+adjustable from the phone while the digits were garbage. That narrowed it to the
+data travelling down the chain of driver chips.</p>
+<p>The first time, a reboot cleared it, and since there had been power cuts it was
+written down as a one-off electrical glitch. <strong>That was wrong.</strong> It came back, and
+the real cause was cold solder joints on the driver chips. Reflowing the chips
+fixed it.</p>
+<p>A reboot that "fixes" an intermittent fault hasn't told you anything about the
+cause. On a hand-reworked board, check the joints first.</p>
 <p><strong>When a symptom appears only at a particular brightness, suspect the power.</strong>
 Firmware doesn't know how bright the display is.</p>
+<hr>
+<h2 id="where-it-ended-up">Where it ended up</h2>
+<p>The temporary wiring gave way to a tidy loom behind the case:</p>
+<p><img loading="lazy" alt="The D1 Mini with its final colour-coded wiring" src="images/13-esp8266-final-wiring.jpg"></p>
+<p><img loading="lazy" alt="The finished clock face showing the time, weekday and full date" src="images/15-clock-face.jpg"></p>
 <hr>
 <h2 id="what-wed-tell-someone-doing-this">What we'd tell someone doing this</h2>
 <ol>
@@ -197,6 +243,7 @@ Firmware doesn't know how bright the display is.</p>
 <li><strong>Decide what you don't need to know.</strong> Then write down that you decided it.</li>
 <li><strong>Voltages, not in-circuit resistance.</strong> Parallel paths lie.</li>
 <li><strong>Brightness-dependent bugs are power bugs.</strong></li>
+<li><strong>Intermittent means joints.</strong> Reflow before you theorise.</li>
 <li><strong>Write it down while it's fresh.</strong> The raw log in this folder was written
    during the work, and it's the only reason this account can be accurate.</li>
 </ol>

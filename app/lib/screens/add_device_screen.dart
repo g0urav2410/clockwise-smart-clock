@@ -33,8 +33,13 @@ class _AddDeviceScreenState extends State<AddDeviceScreen> {
     });
     final r = await DiscoveryService.scan();
     if (!mounted) return;
+    // A clock already in the saved list has nothing to do here -- showing
+    // it again invites adding a duplicate entry for the same chipId. It
+    // only belongs in this list again once it's actually gone from the
+    // saved list (removed, or a factory reset dropped its chipId).
+    final savedChipIds = context.read<ClockController>().devices.map((d) => d.chipId).toSet();
     setState(() {
-      _found = r;
+      _found = r.where((f) => !savedChipIds.contains(f.info.chipId)).toList();
       _scanning = false;
     });
   }

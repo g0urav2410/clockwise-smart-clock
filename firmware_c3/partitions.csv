@@ -1,0 +1,16 @@
+# Two OTA slots plus a data partition, on the 4 MB flash inside an
+# ESP32-C3-MINI-1 (the -1 carries 4 MB; check the part marking if a different
+# module is ever used).
+#
+# Two app slots is the point: the ESP8266 build has exactly one, so a bad OTA
+# leaves an unbootable clock recoverable only over USB with the case open --
+# Here a failed image can be rolled back to the slot that
+# was already working.
+#
+# Name,     Type, SubType,  Offset,   Size
+nvs,        data, nvs,      0x9000,   0x6000
+otadata,    data, ota,      0xf000,   0x2000
+phy_init,   data, phy,      0x11000,  0x1000
+ota_0,      app,  ota_0,    0x20000,  0x180000
+ota_1,      app,  ota_1,    0x1A0000, 0x180000
+storage,    data, littlefs, 0x320000, 0xD0000

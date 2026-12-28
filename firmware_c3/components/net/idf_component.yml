@@ -1,0 +1,4 @@
+# mDNS left the ESP-IDF core tree after v5.0 and is now a managed component
+# pulled from the registry, so it has to be declared rather than just REQUIREd.
+dependencies:
+  espressif/mdns: "^1.8.0"

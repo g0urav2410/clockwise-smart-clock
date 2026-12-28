@@ -31,7 +31,7 @@ class WorldPlace {
 
   String get country => kCountryNames[countryCode] ?? countryCode;
 
-  /// "Jammu, India" / "Jammu and Kashmir, India"
+  /// "Kochi, India" / "Kerala, India"
   String get label => '$name, $country';
 
   String get subtitle => isState ? '$country · state' : country;

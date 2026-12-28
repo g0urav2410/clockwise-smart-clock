@@ -13,7 +13,7 @@ import re
 import sys
 import pathlib
 
-SRC = pathlib.Path(__file__).resolve().parent.parent / "firmware_pio" / "src" / "main.cpp"
+SRC = pathlib.Path(__file__).resolve().parent.parent / "firmware" / "src" / "main.cpp"
 NAMES = "abcdefg"
 
 

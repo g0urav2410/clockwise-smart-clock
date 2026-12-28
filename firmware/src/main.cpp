@@ -7,14 +7,8 @@
 
   Pins: SDI=D7(13) CLK=D6(12) LE=D1(5) OE=D5(14)  SDA=D3(0) SCL=D4(2)
 
-  Serial (hardware UART0, 115200) is shared between the USB debug console and
-  the HLK-LD2402 presence radar's RX/TX -- both can be wired at once. Incoming
-  bytes are routed by their leading byte: 'O'/'d' (the radar's own "OFF" /
-  "distance : NN" text) or 0xF4 (an engineering binary frame) go to the radar
-  parser; everything else -- digits and the letters below -- is a typed debug
-  command, exactly as before. The two never collide because no debug command
-  starts with 'O', 'd' or a non-ASCII byte. See the full command list printed
-  at boot.
+  Serial (hardware UART0, 115200) is the USB debug console. See the full
+  command list printed at boot.
 
   Serial testing tools (all @115200) -- kept for future hardware debugging,
   not just the original bring-up:
@@ -47,19 +41,19 @@
 #include <PubSubClient.h>
 // The asynchronous web server (ESPHome's fork -- see platformio.ini). Replaces
 // ESP8266WebServer, which served one request at a time from inside the same
-// loop() that drives the display, MQTT and the radar UART, so any slow request
+// loop() that drives the display, MQTT and the web server, so any slow request
 // froze the whole clock. Everything HTTP now runs on this one server, including
 // the first-time setup portal -- ESP8266WebServer is gone from the firmware
 // entirely (the two can't even be included together: their HTTP_* constants
 // collide).
 #include <ESPAsyncWebServer.h>
+#include <ESPAsyncTCP.h>
 #include <ESP8266mDNS.h>
 #include <ESP8266HTTPClient.h>
 #include <base64.h>
-#include "LD2402.h"
 
 
-#define FW_VERSION "0.3.2"   // 0.3.2: radar threshold API renamed motion/micro -> trigger/motionless
+#define FW_VERSION "0.4.0"   // 0.4.0: presence sensor removed, HA brightness floor, non-blocking MQTT connect
                              // 0.3.0: web server moved to ESPAsyncWebServer
 
 // WiFi credentials live in cfg.json now, set by the custom setup portal
@@ -165,32 +159,62 @@ struct Config {
     // who would rather the clock just stayed a clock.
     int  wifiAlertOnS  = 5;
     int  wifiAlertOffS = 5;
-    // HLK-LD2402 presence radar, wired to hardware Serial. Only the ESP-side
-    // preference lives here -- calibration/thresholds live on the sensor's own
-    // flash (set via /api/sensor, saved with its own save command), not
-    // duplicated here.
+    // Reserved (formerly the LD2402 presence-sensor fields and the
+    // radar/console UART-ownership toggle, removed when the sensor was split
+    // into its own product). Left as same-sized, same-typed padding rather
+    // than deleted: this struct is persisted as a raw binary blob (see
+    // loadConfig()/saveConfig() below), so removing fields outright would
+    // shift every field after them and read an existing clock's saved config
+    // as the wrong shape on the next boot -- the append/preserve-only
+    // discipline the C3 port's config.h documents in more detail.
+    // Minimum-brightness floor. The automatic modes (schedule, sun) may not
+    // take the display below minPct while minEnabled is on -- so a clock in a
+    // lit room stays readable even when sun mode has decided it's the middle
+    // of the night. It only ever lifts brightness, never caps it.
     //
-    // Full data by default: presence + distance + all 32 energy gates
-    // (trigger + motionless). The switch into this mode was previously
-    // broken by a malformed setOutputMode command (missing the 2-byte command
-    // value -- see LD2402::setOutputMode), which is what made engineering mode
-    // silence the sensor. With that fixed the switch is clean, so full data is
-    // the default the user actually wants. endConfig() also retries now, so a
-    // missed exit-config ACK can't leave the sensor stuck/muted.
-    bool sensorEngineering = true;   // true = full data (distance + energy gates), false = presence + distance only
-    // Presence dimming overlay -- off by default, works on top of any mode.
-    // See applyPresenceOverlay().
-    bool presenceDimEnabled  = false;
-    int  presenceAwayPct     = 0;
-    int  presenceTimeoutMin  = 5;
-    // The one UART is either the radar's or a USB debug console's -- never both
-    // (the sensor's binary bytes get executed as console commands otherwise,
-    // which blanked the display). One toggle picks the role:
-    //   false (default) -> radar owns Serial: sensor works, no console, quiet TX
-    //   true            -> debug console: command parser + logs on, radar paused
-    // Use debug mode with the sensor physically unplugged (USB is on the same
-    // two pins). Persisted so it stays where you leave it; the app shows which.
-    bool serialDebug = false;
+    // This clock has no light sensor and never will. The floor exists to be
+    // driven from outside: it's exposed to Home Assistant as a writable
+    // number + switch pair, so an automation can steer it from a light reading
+    // taken by some *other* device on the network (the Presently node's LDR,
+    // in this house). Deliberately no room-light logic in this firmware --
+    // where the light reading comes from is Home Assistant's problem, not the
+    // clock's, which is what keeps the clock working the same with or without
+    // any of that set up.
+    //
+    // Manual mode is exempt on purpose: dragging the slider to 2% is an
+    // explicit instruction, and a floor that overrode your own finger would
+    // read as the slider being broken. See modeTargetPct().
+    //
+    // Occupying two of the reserved padding slots left behind when the
+    // presence sensor was removed, rather than appending: same size, same
+    // types, same offsets, so an existing clock's saved blob still loads and
+    // CFG_BIN_VERSION doesn't need to move. The old fields read as false/0,
+    // which is exactly this feature's off state.
+    bool minEnabled    = false;   // was reservedBool1
+    bool reservedBool2 = false;
+    int  minPct        = 0;       // was reservedInt1
+    // How long a Home-Assistant-driven floor stays trusted, in minutes.
+    // 0 disables the check entirely.
+    //
+    // The floor exists to be steered from a light reading taken by another
+    // device, which means it can go stale in a way an ordinary setting
+    // cannot: if that device dies, the last number it sent stays applied
+    // forever. Dying at night leaves the clock dim through a bright
+    // morning; dying in daylight leaves it blazing all night, which is the
+    // worse of the two.
+    //
+    // Past this many minutes with no MQTT write, the floor is ignored and
+    // the active mode's own night level takes over -- sunNight or night,
+    // both already user-set, so there is nothing extra to configure and
+    // nothing to forget. Nothing is erased; the next write revives it.
+    //
+    // Deliberately in the firmware rather than a Home Assistant automation:
+    // HA going down is one of the failures this protects against, so a
+    // watchdog living inside HA would fail at exactly the wrong moment.
+    //
+    // Occupying reservedInt2, so no config version change.
+    int  minStaleMin   = 30;
+    bool reservedBool3 = false;
     // Optional scheduled restart -- resets heap fragmentation to 0 rather than
     // trying to eliminate it in code (not realistically fixable: any web
     // request handling does some varying-sized temporary allocation). Off by
@@ -206,10 +230,19 @@ struct Config {
     long autoRebootAnchorDay       = 0;
 } cfg;
 
-const char *CFG_PATH = "/cfg.json";
+const char *CFG_PATH = "/cfg.json";        // legacy, migration source only
+const char *CFG_PATH_BIN = "/cfg.bin";
+// Bump whenever Config's shape changes. A blob whose version doesn't match
+// is treated as "not found" -- falls back to the legacy JSON path (which
+// itself falls back to compiled-in defaults for any field it doesn't
+// recognise), never read as the wrong shape.
+#define CFG_MAGIC       0x434C4B31u   // "CLK1"
+#define CFG_BIN_VERSION 1u
 
-void loadConfig() {
-    if (!LittleFS.begin()) { Serial.println("LittleFS mount failed"); return; }
+// One-time migration source, and the only place that still touches JSON for
+// config -- see loadConfig() below for why this isn't the normal path
+// anymore. Behavior is otherwise unchanged from before this was renamed.
+void loadConfigLegacyJson() {
     File f = LittleFS.open(CFG_PATH, "r");
     if (!f) { Serial.println("No saved config, using defaults"); return; }
     JsonDocument doc;
@@ -251,21 +284,61 @@ void loadConfig() {
     cfg.sunFullPct  = doc["sunFull"]  | cfg.fullPct;
     cfg.sunNightPct = doc["sunNight"] | cfg.nightPct;
     cfg.manualPct   = doc["manual"]   | cfg.fullPct;
+    cfg.minEnabled  = doc["minEnabled"] | false;
+    cfg.minPct      = doc["minPct"]     | 0;
     strlcpy(cfg.tzPosix, doc["tz"] | "IST-5:30", sizeof(cfg.tzPosix));
     cfg.wifiAlertOnS  = doc["wifiAlertOn"]  | 5;
     cfg.wifiAlertOffS = doc["wifiAlertOff"] | 5;
     strlcpy(cfg.wifiSsid, doc["wifiSsid"] | "", sizeof(cfg.wifiSsid));
     strlcpy(cfg.wifiPass, doc["wifiPass"] | "", sizeof(cfg.wifiPass));
     cfg.wifiMigrated = doc["wifiMigrated"] | false;
-    cfg.sensorEngineering = doc["sensorEng"] | true;
-    cfg.presenceDimEnabled = doc["presenceDim"]     | false;
-    cfg.presenceAwayPct    = doc["presenceAway"]    | 0;
-    cfg.presenceTimeoutMin = doc["presenceTimeout"] | 5;
-    cfg.serialDebug        = doc["serialDebug"]     | false;
     cfg.autoRebootEnabled     = doc["autoReboot"]       | false;
     cfg.autoRebootIntervalDays = doc["autoRebootDays"]  | 7;
     cfg.autoRebootHour        = doc["autoRebootHour"]   | 4;
     cfg.autoRebootAnchorDay   = doc["autoRebootAnchor"] | 0;
+}
+
+void saveConfig();   // defined below; loadConfig()'s one-time migration path calls it
+
+// Config struct is pure POD (fixed char[]/int/bool/float fields, no String
+// anywhere in it) -- confirmed before writing this, since a raw byte dump
+// of a struct holding a String would serialize a pointer, not the text it
+// points to. That makes a binary blob safe here, and it's the single
+// highest-frequency source of heap churn this firmware had: every settings
+// change used to mean a full JSON build + LittleFS text write, and every
+// boot a JSON parse -- ArduinoJson's dynamic document plus String
+// concatenation, repeatedly, is exactly the pattern that fragments a heap
+// with no compaction. This has zero allocation on the normal path; only
+// the one-time legacy migration below still touches JSON, and only once
+// per device, ever.
+void loadConfig() {
+    if (!LittleFS.begin()) { Serial.println("LittleFS mount failed"); return; }
+
+    File f = LittleFS.open(CFG_PATH_BIN, "r");
+    bool loaded = false;
+    if (f) {
+        if (f.size() == sizeof(uint32_t) * 2 + sizeof(cfg)) {
+            uint32_t magic = 0, ver = 0;
+            f.read((uint8_t *)&magic, sizeof(magic));
+            f.read((uint8_t *)&ver, sizeof(ver));
+            if (magic == CFG_MAGIC && ver == CFG_BIN_VERSION) {
+                Config tmp;
+                if (f.read((uint8_t *)&tmp, sizeof(tmp)) == sizeof(tmp)) {
+                    cfg = tmp;
+                    loaded = true;
+                }
+            }
+        }
+        f.close();
+    }
+    if (loaded) { Serial.println("Config loaded (binary)"); return; }
+
+    // No valid binary blob -- either a fresh clock, or one updating from a
+    // firmware that still used JSON. Either way, load whatever's there (or
+    // compiled-in defaults, if truly nothing is) and immediately persist it
+    // in the new format, so this branch runs at most once per device.
+    loadConfigLegacyJson();
+    saveConfig();
 }
 
 // Serialise a document into a String in exactly one allocation.
@@ -287,6 +360,9 @@ static String jsonToString(const JsonDocument &doc) {
     serializeJson(doc, out);
     return out;
 }
+
+long daysFromCivil(int y, int m, int d);
+void civilFromDays(long z, int &y, int &m, int &d);
 
 // The whole persisted config as JSON. Split out of saveConfig() so that
 // "did anything actually change?" can be answered by comparing two of these,
@@ -323,21 +399,28 @@ String configToJson() {
     doc["sunFull"]    = cfg.sunFullPct;
     doc["sunNight"]   = cfg.sunNightPct;
     doc["manual"]     = cfg.manualPct;
+    doc["minEnabled"] = cfg.minEnabled;
+    doc["minPct"]     = cfg.minPct;
+    doc["minStaleMin"] = cfg.minStaleMin;
     doc["tz"]         = cfg.tzPosix;
     doc["wifiAlertOn"]  = cfg.wifiAlertOnS;
     doc["wifiAlertOff"] = cfg.wifiAlertOffS;
     doc["wifiSsid"]     = cfg.wifiSsid;
     doc["wifiPass"]     = cfg.wifiPass;
     doc["wifiMigrated"] = cfg.wifiMigrated;
-    doc["sensorEng"]     = cfg.sensorEngineering;
-    doc["presenceDim"]      = cfg.presenceDimEnabled;
-    doc["presenceAway"]     = cfg.presenceAwayPct;
-    doc["presenceTimeout"]  = cfg.presenceTimeoutMin;
-    doc["serialDebug"]      = cfg.serialDebug;
     doc["autoReboot"]       = cfg.autoRebootEnabled;
     doc["autoRebootDays"]   = cfg.autoRebootIntervalDays;
     doc["autoRebootHour"]   = cfg.autoRebootHour;
     doc["autoRebootAnchor"] = cfg.autoRebootAnchorDay;
+    // So the app can actually tell you what day the schedule will fire,
+    // instead of just "every N days" with no visible anchor.
+    if (cfg.autoRebootEnabled) {
+        int ny, nm, nd;
+        civilFromDays(cfg.autoRebootAnchorDay + cfg.autoRebootIntervalDays, ny, nm, nd);
+        char nb[12];
+        snprintf(nb, sizeof(nb), "%04d-%02d-%02d", ny, nm, nd);
+        doc["autoRebootNext"] = nb;
+    }
     return jsonToString(doc);
 }
 
@@ -346,21 +429,33 @@ void saveConfig() {
     // has a finite number of write cycles, and plenty of callers save
     // unconditionally after touching a setting that may not have changed --
     // re-selecting the value already set, or a client POSTing its whole config
-    // back. Serialising to a String first to compare costs a few hundred bytes
-    // of heap briefly, which is cheap next to a needless erase/write cycle.
-    String out = configToJson();
-    File rd = LittleFS.open(CFG_PATH, "r");
+    // back. A plain memcmp against what's on flash costs zero heap, unlike
+    // the old JSON-string comparison it replaced.
+    File rd = LittleFS.open(CFG_PATH_BIN, "r");
     if (rd) {
-        bool same = (rd.size() == out.length()) && (rd.readString() == out);
+        bool same = false;
+        if (rd.size() == sizeof(uint32_t) * 2 + sizeof(cfg)) {
+            uint32_t magic = 0, ver = 0;
+            rd.read((uint8_t *)&magic, sizeof(magic));
+            rd.read((uint8_t *)&ver, sizeof(ver));
+            Config onFlash;
+            if (magic == CFG_MAGIC && ver == CFG_BIN_VERSION &&
+                rd.read((uint8_t *)&onFlash, sizeof(onFlash)) == sizeof(onFlash)) {
+                same = memcmp(&onFlash, &cfg, sizeof(cfg)) == 0;
+            }
+        }
         rd.close();
         if (same) return;   // nothing to do -- deliberately silent, this is the common case
     }
 
-    File f = LittleFS.open(CFG_PATH, "w");
+    File f = LittleFS.open(CFG_PATH_BIN, "w");
     if (!f) { Serial.println("Config save failed (open)"); return; }
-    f.print(out);
+    uint32_t magic = CFG_MAGIC, ver = CFG_BIN_VERSION;
+    f.write((uint8_t *)&magic, sizeof(magic));
+    f.write((uint8_t *)&ver, sizeof(ver));
+    f.write((uint8_t *)&cfg, sizeof(cfg));
     f.close();
-    Serial.println("Config saved to LittleFS");
+    Serial.println("Config saved (binary)");
 }
 
 WiFiClient espClient;
@@ -432,6 +527,33 @@ const uint8_t font[10] = {0x3F,0x06,0x5B,0x4F,0x66,0x6D,0x7D,0x07,0x7F,0x6F};
 
 bool frame[NUM_OUTPUTS];
 int  brightness = 40;
+
+// millis() of the last floor write that arrived over MQTT, or 0 when nothing
+// has ever driven the floor since boot.
+//
+// Not persisted, deliberately: after a reboot the floor is untrusted until
+// Home Assistant speaks again, which is the safe direction to be wrong in.
+unsigned long lastFloorMqttMs = 0;
+
+// True when the floor should be ignored -- either Home Assistant has gone
+// quiet for longer than cfg.minStaleMin, or it has never spoken at all.
+// Reported to the app and over MQTT so a clock that has quietly stopped
+// following the room can be seen doing it.
+//
+// Zero used to mean "set by hand, never expires", so a floor that was never
+// MQTT-driven applied forever. That made the reboot case backwards: the
+// clock forgot it had been following anything and froze at the last value
+// Home Assistant sent, which is precisely the failure minStaleMin exists to
+// prevent. There is no longer a by-hand case to protect -- a fixed floor is
+// what the schedule's `night` and sun mode's `sunNight` already are, both
+// already user-set. This one exists only to be steered from outside, so
+// "nobody is steering it" and "whoever was steering it stopped" are the
+// same condition and get the same answer.
+bool minFloorStale() {
+    if (!cfg.minEnabled || cfg.minStaleMin <= 0) return false;
+    if (lastFloorMqttMs == 0) return true;
+    return (millis() - lastFloorMqttMs) > (unsigned long)cfg.minStaleMin * 60000UL;
+}
 bool manualMode = false;   // when true, show one output; don't auto-render clock
 int  manualPos  = 0;
 // Seconds on the reset button past which nothing fires -- see the release
@@ -447,6 +569,7 @@ const int LOG_CAP = 40;
 String logBuf[LOG_CAP];
 int logHead = 0, logCount = 0;
 bool rtcReadAll(int &h12, bool &pm, int &m, int &s, int &dd, int &mo, int &yr, int &dow);   // defined below, used here for real timestamps
+const char *ct(const char *suffix);   // defined below, used here for MQTT topics
 void logAdd(const String &s) {
     int h, m, sec, dd, mo, yr, dw; bool pm;
     char ts[12];
@@ -470,7 +593,7 @@ void logAdd(const String &s) {
 unsigned long loopCounter = 0;
 unsigned long lastLoopHz  = 0;
 
-bool colonOn    = true;    // on for 800ms then a brief 200ms blank each
+bool colonOn    = true;    // on for 200ms then blanked for the rest of each
                            // second -- one clear flash per second (easy to
                            // count), rather than a 50/50 on/off that only
                            // completes one cycle every two seconds
@@ -478,118 +601,8 @@ bool colonOn    = true;    // on for 800ms then a brief 200ms blank each
 // the once-a-second tick, read by renderAll().
 bool wifiAlertActive = false;
 // OE PWM frequency and the logo LED now live in cfg (persisted) -- see cfg.oeFreq / cfg.logoOn
-// HLK-LD2402 presence radar, on hardware Serial (RX/TX) -- see LD2402.h.
-LD2402 radar;
-bool presenceDetected = false;   // mirrors radar.presence(), updated every loop()
 
-// Non-blocking calibration state, driven from loop() (see the polling block
-// near the bottom of loop()) instead of one long blocking HTTP handler --
-// that old approach tied up the ESP8266's single-request web server AND froze
-// renderAll()/MQTT/NTP for up to 120s, since they all live in the same loop()
-// as httpServer.handleClient(). Now apiSensorCalibratePost() just kicks this
-// off and returns instantly; apiSensorCalibrateProgressGet() reports whatever
-// loop() has last learned, also instantly.
-bool calRunning = false;
-bool calDone = false;         // true once running finished (success or not)
-uint8_t calPercent = 0;
-bool calGotAnyProgress = false;
-uint8_t calConsecutiveMisses = 0;
-unsigned long calLastPollMs = 0;
-unsigned long calStartMs = 0;   // 120s backstop, see apiSensorCalibratePost's comment
-bool calGotInterference = false;
-bool calInterference = false;
-uint16_t calInterferenceGates = 0;
-
-// ── the radar UART is a single shared resource; this is the lock on it ──
-//
-// The ESP8266 has no preemptive threads, but that is NOT the same as "nothing
-// can interleave". The async web server's callbacks fire from the TCP stack,
-// which gets control at every yield() -- and the radar driver's blocking
-// command/ACK reads (readFrameBlocking, used by everything inside an
-// enableConfig()/endConfig() bracket) yield() deliberately while they wait.
-// So an incoming HTTP request genuinely CAN start its own radar exchange in
-// the middle of one already in flight, and both then read each other's reply
-// bytes off the same UART. With the old one-request-at-a-time server this was
-// impossible; with the async server it is the main new hazard, which is why
-// this guard is part of the migration rather than a later hardening pass.
-//
-// A plain bool is enough -- no atomics needed -- precisely because there are
-// no real threads: the check-and-set below has no yield() between the read and
-// the write, so nothing can slip in between. The RAII wrapper is what
-// guarantees that structurally, and guarantees the release on every exit path.
-//
-// Only paths that do a UART request/response exchange need this. The cached
-// getters (presence(), connected(), read(), bytesReceived(), lastByteMs()) are
-// plain field reads of state the streaming parser already filled in -- they
-// touch no serial and need no lock.
-volatile bool radarBusy = false;
-
-struct RadarLock {
-    bool acquired;
-    RadarLock() : acquired(!radarBusy) { if (acquired) radarBusy = true; }
-    ~RadarLock() { if (acquired) radarBusy = false; }
-    RadarLock(const RadarLock &) = delete;
-    RadarLock &operator=(const RadarLock &) = delete;
-};
-
-// ── deferred sensor work: handlers park a job, loop() performs it ──
-//
-// A request handler on the async server runs inside the TCP stack's own
-// context, and the hard rule there is that it must return promptly. Talking to
-// the radar does not: entering config mode alone can take 2.5s, reading all 32
-// thresholds is 32 round-trips, a bulk save measures ~6.2s -- and the driver
-// yield()s throughout those waits, which is not something a handler may do.
-//
-// Doing it anyway does not merely feel slow, it breaks the device. Measured on
-// the real clock with the sensor connected: the main loop fell from ~19,000
-// iterations/second to 1, /api/sensor/config never answered at all, and the app
-// reported "cannot load sensor settings". The same rule, broken the same way,
-// reset the board outright when the setup portal scanned for WiFi networks.
-//
-// So the exchange goes back where it always used to live -- loop(), which is
-// allowed to take its time. The handler records what was asked and parks the
-// request; loop() does the work and sends the reply. Externally nothing
-// changes: the client waits for its response exactly as before. What changes is
-// that the web server keeps answering everything else while it waits.
-//
-// (This does still pause the display for the length of one exchange, same as
-// before the migration -- making the driver itself non-blocking is a separate
-// job. Calibration, the long one at up to two minutes, is already polled and
-// doesn't pause anything.)
-struct RadarJob {
-    enum Kind : uint8_t { NONE, CONFIG_GET, THRESHOLDS_GET, CONFIG_POST, GATE_POST, AUTOGAIN, CALIBRATE };
-    Kind kind = NONE;
-    // Nulled by the disconnect callback if the client gives up while queued or
-    // mid-exchange -- the server frees the request there, so this must be
-    // re-checked before replying rather than trusting a saved pointer.
-    AsyncWebServerRequest *req = nullptr;
-    JsonDocument params;                  // POST body, for the jobs that take one
-};
-RadarJob radarJob;
-
-void apiSensorBusy(AsyncWebServerRequest *request);   // defined with the other API helpers
-
-// Returns false (and has already answered 409) if the radar is unavailable.
-static bool startRadarJob(AsyncWebServerRequest *request, RadarJob::Kind kind,
-                          JsonDocument *params = nullptr) {
-    if (radarJob.kind != RadarJob::NONE || radarBusy) { apiSensorBusy(request); return false; }
-    radarJob.kind = kind;
-    radarJob.req  = request;
-    if (params) radarJob.params.set(*params); else radarJob.params.clear();
-    request->onDisconnect([]() { radarJob.req = nullptr; });
-    // The server gives every new connection a 3-second "no data received"
-    // timeout and only clears it when a response goes out (WebServer.cpp sets
-    // it, AsyncWebServerRequest::send clears it). A parked request has no
-    // response yet, so without this the connection is closed out from under a
-    // job that takes longer than 3s -- which a bulk threshold save always does.
-    // Seen exactly that: the save completed and was logged, but the reply had
-    // nowhere to go and the client saw an empty response after 3.4s.
-    if (request->client()) request->client()->setRxTimeout(0);
-    return true;
-}
-// The once-a-second tick log. Only ever prints when cfg.serialDebug is on
-// (the console mode) -- in sensor mode the UART's TX must stay quiet (it's the
-// sensor's RX). Defaults true so debug mode shows ticks immediately; 'l'
+// The once-a-second tick log. Defaults true so it shows immediately; 'l'
 // toggles it within a debug session.
 bool tickLogEnabled = true;
 
@@ -614,6 +627,9 @@ int dowFromDate(int yr4, int mo1, int dd) {
 
 
 int lastDutyWritten = -1;
+// -1 = no live preview chase in flight; else the duty stepFade() is
+// continuously chasing toward for a live slider drag. See stepFade().
+int previewTargetDuty = -1;
 
 // Brightness curve, computed live so it can be compared without reflashing.
 //
@@ -665,6 +681,7 @@ void setDuty(int duty) {
 }
 
 void setBrightness(int pct) {
+    previewTargetDuty = -1;   // an authoritative set wins over any live chase
     brightness = constrain(pct, 0, 100);
     setDuty(dutyForPct(brightness));
 }
@@ -704,20 +721,28 @@ void doFactoryReset() {
 // kept so the fade lands on an exact percent and `brightness` stays truthful.
 int  fadeFromDuty = -1, fadeToDuty = -1, fadeToPct = -1;   // -1 = no fade
 unsigned long fadeStart = 0;
+// Duration of the fade currently in flight -- defaults to cfg.fadeMs (the
+// schedule's own crossfade setting), but beginFade()'s durationMs lets a
+// caller override it. Live-preview drags don't use this at all any more --
+// see previewTargetDuty and stepFade()'s chase branch.
+int  fadeDurationMs = 0;
 int  lastAutoSyncDay = -1;            // day-of-month of the last daily NTP check
 
-void cancelFade() { fadeFromDuty = fadeToDuty = fadeToPct = -1; }
+void cancelFade() { fadeFromDuty = fadeToDuty = fadeToPct = -1; previewTargetDuty = -1; }
 
-void beginFade(int to) {
+void beginFade(int to, int durationMs = -1) {
+    previewTargetDuty = -1;   // a scheduled fade wins over any live chase
     if (to == fadeToPct) return;       // already heading there
+    int ms = (durationMs >= 0) ? durationMs : cfg.fadeMs;
     // Start from the duty actually on the pin, not from dutyForPct(brightness):
     // if a fade is already in flight those differ, and using the percent would
     // snap backwards before fading forwards.
-    fadeFromDuty = (lastDutyWritten >= 0) ? lastDutyWritten : dutyForPct(brightness);
-    fadeToDuty   = dutyForPct(to);
-    fadeToPct    = to;
-    fadeStart    = millis();
-    if (cfg.fadeMs <= 0) { setBrightness(to); cancelFade(); }
+    fadeFromDuty  = (lastDutyWritten >= 0) ? lastDutyWritten : dutyForPct(brightness);
+    fadeToDuty    = dutyForPct(to);
+    fadeToPct     = to;
+    fadeDurationMs = ms;
+    fadeStart     = millis();
+    if (ms <= 0) { setBrightness(to); cancelFade(); }
 }
 
 // Night wraps past midnight (e.g. 23 -> 6), so the comparison flips depending
@@ -740,6 +765,22 @@ long daysFromCivil(int y, int m, int d) {
     unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
     unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     return era * 146097 + (long)doe - 719468;
+}
+
+// Inverse of daysFromCivil -- so the app can be told the actual calendar
+// date the auto-reboot schedule will next fire on, instead of just "every
+// N days" with no visible anchor.
+void civilFromDays(long z, int &y, int &m, int &d) {
+    z += 719468;
+    long era = (z >= 0 ? z : z - 146096) / 146097;
+    unsigned doe = (unsigned)(z - era * 146097);
+    unsigned yoe = (doe - doe/1460 + doe/36524 - doe/146096) / 365;
+    long yr = (long)yoe + era * 400;
+    unsigned doy = doe - (365*yoe + yoe/4 - yoe/100);
+    unsigned mp = (5*doy + 2)/153;
+    d = (int)(doy - (153*mp+2)/5 + 1);
+    m = (int)(mp + (mp < 10 ? 3 : -9));
+    y = (int)(yr + (m <= 2));
 }
 
 // While the user is dragging a slider in the app we hold the scheduler off.
@@ -839,7 +880,7 @@ float solarPeakElevation(int yr, int mo, int dd) {
 // but that's flat-out wrong except around one specific time of year: in
 // midsummer the sun clears 25 degrees quickly and stays flat at max for ~10
 // hours, while in midwinter at higher latitudes it may barely reach 25 at
-// all (ISSUES.md #6). Scaling to the actual peak means "full at solar noon,
+// all. Scaling to the actual peak means "full at solar noon,
 // easing down toward morning/evening" always holds, any season, any latitude.
 // cfg.sunHighDeg is kept (still saved/loaded) for compatibility but no longer
 // used here.
@@ -890,17 +931,21 @@ int targetPctForTime(int h24, int minute) {
 // overlay below (which needs to know what to snap back to when someone
 // returns -- e.g. Sun mode's *current* afternoon level, not a stale one).
 int modeTargetPct(int h24, int minute, int yr, int mo, int dd) {
-    if (cfg.mode == MODE_SUN)      return sunPct(yr, mo, dd, h24, minute);
-    if (cfg.mode == MODE_SCHEDULE) return targetPctForTime(h24, minute);
-    return cfg.manualPct;
+    if (cfg.mode == MODE_MANUAL) return cfg.manualPct;   // floor does not apply -- see cfg.minEnabled
+    const int want = (cfg.mode == MODE_SUN) ? sunPct(yr, mo, dd, h24, minute)
+                                            : targetPctForTime(h24, minute);
+    // The floor, applied at the one point every automatic mode funnels
+    // through, so sun and schedule both get it without either knowing it
+    // exists. Lifts only: a mode asking for more than the floor is left
+    // alone.
+    // A stale floor is ignored outright rather than replaced with some
+    // other number. The mode we just computed `want` from already has its
+    // own adjustable night level (sunNight / night), so falling back to it
+    // is falling back to a floor the user already set -- adding a separate
+    // "safe minimum" setting would just be a second, worse copy of one.
+    if (cfg.minEnabled && !minFloorStale() && want < cfg.minPct) return cfg.minPct;
+    return want;
 }
-
-// ── presence dimming overlay state -- declared here (ahead of both
-// updateSchedule() and applyPresenceOverlay()) since updateSchedule() needs
-// to check presenceDimActive to know when to yield control. See
-// applyPresenceOverlay() below for what actually drives it. ──
-unsigned long lastPresenceMs = 0;
-bool presenceDimActive = false;
 
 // Called once a second with the RTC's time (fade=true: smooth automatic
 // day/night transitions), and once right after a user changes a setting
@@ -910,7 +955,6 @@ bool presenceDimActive = false;
 void updateSchedule(int h24, int minute, int yr, int mo, int dd, bool fade) {
     if (cfg.mode == MODE_MANUAL) return;
     if (millis() < previewHoldUntil) return;   // user is previewing; leave it alone
-    if (presenceDimActive) return;             // presence overlay has the wheel right now
     // Fade rather than snap: both modes already spread the change over many
     // minutes, so each once-a-second step is normally tiny, but that broke down
     // at the dim end -- 2% to 1% halves the light output in one step. cfg.fadeMs
@@ -922,32 +966,6 @@ void updateSchedule(int h24, int minute, int yr, int mo, int dd, bool fade) {
     else { cancelFade(); setBrightness(want); }
 }
 
-// ── presence dimming overlay -- works on top of any brightness mode,
-// Manual included, since it is an explicit opt-in rather than the mode's own
-// behavior. Off by default (cfg.presenceDimEnabled = false): nothing changes
-// for anyone who hasn't turned it on.
-//
-// Edge-triggered on purpose: only fires a fade when presence actually flips,
-// not every tick, so it doesn't fight a user's live brightness drag (which
-// already gets a previewHoldUntil window) or repeatedly re-fade to the same
-// target. lastPresenceMs starts at boot time (set in setup()), so an empty
-// room at boot dims after one full timeout rather than staying bright forever
-// waiting for a presence event that may never come.
-void applyPresenceOverlay(int h24, int minute, int yr, int mo, int dd) {
-    if (!cfg.presenceDimEnabled) { presenceDimActive = false; return; }
-    if (radar.presence()) lastPresenceMs = millis();
-    if (millis() < previewHoldUntil) return;   // user is previewing; leave it alone
-
-    const bool timedOut = (millis() - lastPresenceMs) >=
-        (unsigned long)cfg.presenceTimeoutMin * 60000UL;
-    if (timedOut == presenceDimActive) return;   // already in the right state
-    presenceDimActive = timedOut;
-
-    const int target = timedOut ? cfg.presenceAwayPct
-                                 : modeTargetPct(h24, minute, yr, mo, dd);
-    beginFade(target);
-}
-
 // Called often from loop() -- steps an in-progress fade, non-blocking.
 // Steps an in-progress fade. Throttled to ~50Hz: this used to run on every
 // loop iteration, and each call means an analogWrite, which restarts the
@@ -956,9 +974,26 @@ void applyPresenceOverlay(int h24, int minute, int yr, int mo, int dd) {
 unsigned long lastFadeStep = 0;
 
 void stepFade() {
-    if (fadeToPct < 0) return;
+    if (fadeToPct < 0 && previewTargetDuty < 0) return;
     if (millis() - lastFadeStep < 20) return;
     lastFadeStep = millis();
+
+    if (previewTargetDuty >= 0) {
+        // Continuous exponential chase toward whatever the latest live-drag
+        // value is, re-aimed every tick rather than committed to a fixed
+        // fade duration/step count. A fixed duration divided into ticks
+        // collapses to a near-instant jump once updates arrive faster than
+        // a few tick periods apart (see the C3 firmware's brightness.cpp for
+        // the full writeup of that failure mode) -- this has no such floor,
+        // so it stays smooth whether updates land every 30ms or every 300ms.
+        int cur = (lastDutyWritten >= 0) ? lastDutyWritten : dutyForPct(brightness);
+        int delta = previewTargetDuty - cur;
+        if (delta == 0) return;   // already there; keep chasing this target until superseded
+        int step = delta / 4;     // ~25% of remaining distance per tick
+        if (step == 0) step = (delta > 0) ? 1 : -1;
+        setDuty(cur + step);
+        return;
+    }
 
     // el as a signed long, and fadeMs cast to long in the division below, so
     // this whole expression stays signed arithmetic. It used to mix a signed
@@ -970,13 +1005,13 @@ void stepFade() {
     // bug seen fading to a lower value (never fading to a higher one, since
     // only a negative difference triggers the sign-to-unsigned conversion).
     long el = (long)(millis() - fadeStart);
-    if (el >= (long)cfg.fadeMs) {
+    if (el >= (long)fadeDurationMs) {
         setBrightness(fadeToPct);   // land on the exact percent, not a rounded duty
         cancelFade();
         return;
     }
     setDuty(fadeFromDuty +
-            (int)((long)(fadeToDuty - fadeFromDuty) * el / (long)cfg.fadeMs));
+            (int)((long)(fadeToDuty - fadeFromDuty) * el / (long)fadeDurationMs));
 }
 
 void shiftFrame() {
@@ -1004,7 +1039,8 @@ void putDigit(const int seg[7], int d) {
 // partial shape rather than misdrawing. Check the map above before moving a
 // word to a different slot.
 const uint8_t GL_C = 0x39, GL_E = 0x79, GL_F = 0x71, GL_L = 0x38,
-              GL_n = 0x54, GL_o = 0x5C, GL_r = 0x50;
+              GL_n = 0x54, GL_o = 0x5C, GL_r = 0x50,
+              GL_A = 0x77, GL_t = 0x78;
 
 void putGlyph(const int seg[7], uint8_t mask) {
     for (int s = 0; s < 7; s++) if (mask & (1 << s)) setSeg(seg[s]);
@@ -1065,6 +1101,23 @@ void renderAll(int h12, int m, int dd, int mo, int yr4, int dowSD) {
         } else {
             putDigit(M1seg, m);
         }
+    }
+    // "OtA" over the date and year during a firmware update -- checked ahead
+    // of the "no Con" notice below, matching the C3 build: an OTA write can
+    // briefly make the WiFi stack unresponsive, and "no Con" flashing up for
+    // what's actually an update landing in a few seconds would be a worse,
+    // misleading message. Time stays up regardless, same rule as that notice.
+    // Y2seg is the "hundreds, only ever 0" digit (see its own comment above)
+    // -- 0 and O are the same seven-segment shape, so it doubles as the O.
+    if (Update.isRunning()) {
+        putDigit(Y2seg, 0);
+        putGlyph(Y3seg, GL_t);
+        putGlyph(Y4seg, GL_A);
+        if (dowSD >= 1 && dowSD <= 7) { setSeg(DOW[dowSD-1][0]); setSeg(DOW[dowSD-1][1]); }
+        if (cfg.logoOn) setSeg(LED_LOGO);
+        if (colonOn) setSeg(COLON_OUT);
+        shiftFrame();
+        return;
     }
     // "no Con" over the date and year while WiFi is down -- deliberately never
     // over the time, which has to stay readable at a glance whatever else is
@@ -1568,11 +1621,34 @@ bool runSetupPortal(uint32_t timeoutSec) {
 
     portal.begin();
 
+    // No digit content during setup, matching the C3 build -- nothing here
+    // knows the segment map is even wired to anything worth showing yet, and
+    // a half-rendered clock face reads as more "broken" than "nothing at
+    // all". Only the shared OE line breathes, which is enough on its own to
+    // pulsate whatever LEDs on this board are wired directly to the DC rail
+    // rather than through the shift-register chain (no chain output involved
+    // at all -- they just respond to OE like everything else on that rail).
+    clearFrame();
+    shiftFrame();
+    unsigned long setupAnimStart = millis();
+    unsigned long lastBreathStep = 0;
+
     unsigned long start = millis();
     unsigned long okAt = 0;
     while (timeoutSec == 0 || millis() - start < timeoutSec * 1000UL) {
         dns.processNextRequest();
         yield();
+
+        // ~30Hz, matching stepFade()'s own throttle reasoning: analogWrite
+        // restarts the PWM waveform generator, so this needs to be gentle,
+        // not per-loop-iteration.
+        if (millis() - lastBreathStep >= 33) {
+            lastBreathStep = millis();
+            float phase = (sinf(2.0f * (float)M_PI *
+                (float)((millis() - setupAnimStart) % 2800) / 2800.0f) + 1.0f) / 2.0f;
+            int pct = (int)(12.0f + phase * (65.0f - 12.0f));
+            setDuty((int)lroundf(pct / 100.0f * 1023.0f));
+        }
 
         if (portalPhase == PORTAL_TRYING) {
             if (WiFi.status() == WL_CONNECTED) {
@@ -1668,7 +1744,7 @@ void ntpSync() {
                 logAdd("NTP synced, RTC already accurate (drift " + String(driftSec) + "s)");
             }
             lastSyncStr = String(buf);
-            if (mqtt.connected()) mqtt.publish("clock/lastsync", lastSyncStr.c_str(), true);
+            if (mqtt.connected()) mqtt.publish(ct("lastsync"), lastSyncStr.c_str(), true);
             return;
         }
         delay(500); Serial.print(".");
@@ -1679,8 +1755,12 @@ void ntpSync() {
 
 // ── shared config-apply (used by both MQTT clock/config and the local API) ──
 void applyConfigJson(const JsonDocument &doc) {
-    // Snapshot for the change check at the end -- see there.
-    String cfgBefore = configToJson();
+    // Snapshot for the change check at the end -- see there. A raw struct
+    // copy + later memcmp, not configToJson() into a String: Config is pure
+    // POD (see saveConfig()'s own comment on this), so comparing the struct
+    // directly is exact and free of the JSON-build allocation this used to
+    // do on every single config POST, whether or not anything changed.
+    Config cfgBefore = cfg;
     if (doc["full"].is<int>())       cfg.fullPct     = doc["full"];
     if (doc["dim"].is<int>())        cfg.dimPct      = doc["dim"];
     if (doc["night"].is<int>())      cfg.nightPct    = doc["night"];
@@ -1709,6 +1789,20 @@ void applyConfigJson(const JsonDocument &doc) {
         lastDutyWritten = -1;
     }
     if (doc["mode"].is<int>())  cfg.mode = constrain((int)doc["mode"], 0, 2);
+    // No re-apply needed here: the tail of this function already re-runs
+    // updateSchedule() for the automatic modes, which reads the new floor
+    // through modeTargetPct() and fades to it.
+    // Note what is *not* here: neither of these touches lastFloorMqttMs.
+    //
+    // They used to clear it, back when 0 meant "set by hand, never expires".
+    // Under the current rule 0 means "ignored", so clearing it here would let
+    // the app's own toggle knock out a floor Home Assistant is actively
+    // driving -- switching it off and on again would leave it off in effect
+    // until the next MQTT write. Freshness belongs to whoever is steering the
+    // floor, and only the MQTT command handlers stamp it.
+    if (doc["minEnabled"].is<bool>()) cfg.minEnabled = doc["minEnabled"];
+    if (doc["minPct"].is<int>())      cfg.minPct = constrain((int)doc["minPct"], 0, 100);
+    if (doc["minStaleMin"].is<int>()) cfg.minStaleMin = constrain((int)doc["minStaleMin"], 0, 1440);
     if (doc["lat"].is<float>()) cfg.lat  = constrain((float)doc["lat"], -90.0f, 90.0f);
     if (doc["lon"].is<float>()) cfg.lon  = constrain((float)doc["lon"], -180.0f, 180.0f);
     // sunLow (legacy, one value) sets both ends; sunDawn/sunDusk override it,
@@ -1760,16 +1854,6 @@ void applyConfigJson(const JsonDocument &doc) {
     }
     if (doc["wifiAlertOn"].is<int>())  cfg.wifiAlertOnS  = constrain((int)doc["wifiAlertOn"],  0, 300);
     if (doc["wifiAlertOff"].is<int>()) cfg.wifiAlertOffS = constrain((int)doc["wifiAlertOff"], 0, 300);
-    if (doc["presenceDim"].is<bool>())     cfg.presenceDimEnabled = doc["presenceDim"];
-    if (doc["presenceAway"].is<int>())     cfg.presenceAwayPct    = constrain((int)doc["presenceAway"], 0, 100);
-    if (doc["presenceTimeout"].is<int>())  cfg.presenceTimeoutMin = constrain((int)doc["presenceTimeout"], 1, 240);
-    if (doc["serialDebug"].is<bool>()) {
-        cfg.serialDebug = doc["serialDebug"];
-        // Leaving debug mode: drop any manual-display state a console session
-        // (or stray bytes) may have left set, so the clock face redraws itself
-        // on the next tick instead of needing a physical reset to recover.
-        if (!cfg.serialDebug) manualMode = false;
-    }
     // Re-arm the schedule's anchor to "today" whenever it's (re)enabled or its
     // timing changes -- without this, turning the toggle on with the stale/0
     // anchor already past the interval would fire an immediate restart the
@@ -1804,13 +1888,17 @@ void applyConfigJson(const JsonDocument &doc) {
     //
     // MQTT's own config-apply path (mqttCallback) shares this function, so this
     // covers changes from Home Assistant too, not just the app.
-    if (doc.size() > 0 && configToJson() != cfgBefore) {
-        String keys;
+    if (doc.size() > 0 && memcmp(&cfg, &cfgBefore, sizeof(cfg)) != 0) {
+        char keys[160];
+        size_t off = 0;
+        keys[0] = '\0';
         for (JsonPairConst kv : doc.as<JsonObjectConst>()) {
-            if (keys.length()) keys += ", ";
-            keys += kv.key().c_str();
+            int n = snprintf(keys + off, sizeof(keys) - off, "%s%s",
+                              off ? ", " : "", kv.key().c_str());
+            if (n <= 0 || (size_t)n >= sizeof(keys) - off) break;
+            off += (size_t)n;
         }
-        logAdd("Config changed: " + keys);
+        logAdd(String("Config changed: ") + keys);
     }
 
     saveConfig();
@@ -1864,12 +1952,6 @@ bool apiAuthOK(AsyncWebServerRequest *request) {
 }
 void apiUnauthorized(AsyncWebServerRequest *request) {
     request->send(401, "application/json", "{\"error\":\"unauthorized\"}");
-}
-// Every endpoint that talks to the sensor answers this when another radar
-// exchange is already in flight -- see RadarLock. Deliberately a distinct code
-// from the 504 "sensor not responding": nothing is wrong, just retry.
-void apiSensorBusy(AsyncWebServerRequest *request) {
-    request->send(409, "application/json", "{\"error\":\"sensor busy\"}");
 }
 
 // ── JSON request bodies ──
@@ -1978,12 +2060,11 @@ void apiState(AsyncWebServerRequest *request) {
         doc["rtcOk"] = false;
     }
     doc["brightness"]    = brightness;
-    doc["presence"]      = presenceDetected;
-    auto sensorReading   = radar.read();
-    doc["sensorConnected"] = sensorReading.connected;
-    doc["sensorMoving"]    = sensorReading.moving;
-    doc["sensorDistCm"]    = sensorReading.distanceCm;
-    doc["presenceDimActive"] = presenceDimActive;
+    // Whether the floor is actually being applied right now, and why not if
+    // it isn't. Without this a clock that has quietly stopped following the
+    // room looks identical to one that never was.
+    doc["minFollowing"]  = (lastFloorMqttMs != 0);
+    doc["minStale"]      = minFloorStale();
     doc["lastSync"]      = lastSyncStr;
     doc["rssi"]          = WiFi.RSSI();
     doc["uptime"]        = millis() / 60000;
@@ -2045,16 +2126,22 @@ void apiConfigGet(AsyncWebServerRequest *request) {
     doc["sunFull"]    = cfg.sunFullPct;
     doc["sunNight"]   = cfg.sunNightPct;
     doc["manual"]     = cfg.manualPct;
+    doc["minEnabled"] = cfg.minEnabled;
+    doc["minPct"]     = cfg.minPct;
+    doc["minStaleMin"] = cfg.minStaleMin;
     doc["tz"]         = cfg.tzPosix;
     doc["wifiAlertOn"]  = cfg.wifiAlertOnS;
     doc["wifiAlertOff"] = cfg.wifiAlertOffS;
-    doc["presenceDim"]     = cfg.presenceDimEnabled;
-    doc["presenceAway"]    = cfg.presenceAwayPct;
-    doc["presenceTimeout"] = cfg.presenceTimeoutMin;
-    doc["serialDebug"]     = cfg.serialDebug;
     doc["autoReboot"]      = cfg.autoRebootEnabled;
     doc["autoRebootDays"]  = cfg.autoRebootIntervalDays;
     doc["autoRebootHour"]  = cfg.autoRebootHour;
+    if (cfg.autoRebootEnabled) {
+        int ny, nm, nd;
+        civilFromDays(cfg.autoRebootAnchorDay + cfg.autoRebootIntervalDays, ny, nm, nd);
+        char nb[12];
+        snprintf(nb, sizeof(nb), "%04d-%02d-%02d", ny, nm, nd);
+        doc["autoRebootNext"] = nb;
+    }
     request->send(200, "application/json", jsonToString(doc));
 }
 
@@ -2084,17 +2171,24 @@ void apiNamePost(AsyncWebServerRequest *request, JsonDocument &doc) {
 
 // Live brightness while the user drags the app's slider.
 //
-// Deliberately does NOT save to flash and does NOT fade: dragging fires many
-// times a second, and /api/config would mean a LittleFS write per update --
-// slow enough to make the slider lag, and needless wear on the flash. The app
-// sends the final value to /api/config once on release to persist it.
+// Deliberately does NOT save to flash: dragging fires many times a second,
+// and /api/config would mean a LittleFS write per update -- slow enough to
+// make the slider lag, and needless wear on the flash. The app sends the
+// final value to /api/config once on release to persist it.
+//
+// Chases the target continuously via previewTargetDuty/stepFade() rather
+// than snapping straight to each arriving value -- each dragged value is a
+// discrete WiFi round-trip, not a continuous stream, and snapping made that
+// visible as steps on the real LEDs.
 void apiBrightnessPost(AsyncWebServerRequest *request, JsonDocument &doc) {
     if (!doc["v"].is<int>()) {
         request->send(400, "application/json", "{\"error\":\"bad json\"}"); return;
     }
-    cancelFade();   // cancel any scheduler fade -- the user is in charge now
+    int pct = constrain((int)doc["v"], 0, 100);
     previewHoldUntil = millis() + PREVIEW_HOLD_MS;
-    setBrightness(doc["v"]);
+    cancelFade();                    // yields to the live drag; also clears previewTargetDuty
+    brightness = pct;                // reported immediately; the PWM chases smoothly below
+    previewTargetDuty = dutyForPct(pct);
     request->send(200, "application/json", "{\"ok\":true}");
 }
 
@@ -2107,209 +2201,6 @@ void apiCmdPost(AsyncWebServerRequest *request, JsonDocument &doc) {
     request->send(200, "application/json", "{\"ok\":true}");
 }
 
-// ── radar API -- live data is free (cached fields, no serial round-trip);
-// config/calibration calls are blocking (they talk to the sensor over UART
-// and wait for its ACK) and are meant for a settings screen, not polling. ──
-void apiSensorGet(AsyncWebServerRequest *request) {
-    if (!apiAuthOK(request)) return apiUnauthorized(request);
-    // No RadarLock here on purpose: every field below is a cached value the
-    // streaming parser already filled in. This endpoint touches no UART, which
-    // is what lets the app keep polling live data at 300ms even while a
-    // calibration or a threshold save has the sensor locked.
-    JsonDocument doc;
-    auto r = radar.read();
-    doc["connected"]   = r.connected;
-    doc["presence"]    = r.presence;
-    doc["moving"]      = r.moving;
-    doc["still"]       = r.still;
-    doc["distanceCm"]  = r.distanceCm;
-    doc["engineering"] = radar.haveEnergyGates();
-    // Diagnostics: is the module transmitting at all, regardless of parsing?
-    doc["bytesReceived"]  = radar.bytesReceived();
-    doc["msSinceLastByte"] = radar.lastByteMs() == 0 ? -1
-                              : (long)(millis() - radar.lastByteMs());
-    if (radar.haveEnergyGates()) {
-        JsonArray me = doc["triggerEnergyDb"].to<JsonArray>();
-        JsonArray xe = doc["motionlessEnergyDb"].to<JsonArray>();
-        for (uint8_t i = 0; i < 16; i++) {
-            me.add(radar.triggerEnergyDb(i));
-            xe.add(radar.motionlessEnergyDb(i));
-        }
-    }
-    request->send(200, "application/json", jsonToString(doc));
-}
-
-// Reads the sensor's own settings (they live on ITS flash, not cfg). Kept
-// deliberately LIGHT: only a handful of round-trips, NOT the 32 per-gate
-// thresholds. Reading all 34 params meant ~34 blocking serial exchanges while
-// the single-threaded web server was frozen -- long enough to trip the app's
-// timeout (the 503 the user saw) and, worse, to fight the live engineering
-// stream. The per-gate thresholds are rarely needed and can be a separate
-// on-demand call later; the common settings screen just needs these few.
-//
-// enableConfig pauses the sensor's stream. Whatever happens, endConfig() runs
-// before returning (it retries internally) so the sensor is never left stuck
-// in config mode -- that stranding is exactly what silenced it before.
-void apiSensorConfigGet(AsyncWebServerRequest *request) {
-    if (!apiAuthOK(request)) return apiUnauthorized(request);
-    startRadarJob(request, RadarJob::CONFIG_GET);
-}
-
-// Performed from loop(), not from the handler above -- see RadarJob.
-static String doSensorConfigGet(int &status) {
-    // Permissive, deliberately: enableConfig's ACK is hard to catch amid the
-    // dense engineering stream, so it often returns false EVEN THOUGH the
-    // sensor did enter config mode (proven by the mode switch working when its
-    // commands are sent unconditionally). So we don't gate on its return --
-    // we enter best-effort, then just try the reads. Each read has its own
-    // ACK check; if we're genuinely not in config mode they simply fail and
-    // that field is omitted. endConfig always runs to resume streaming. This
-    // mirrors how the working ESPHome component treats these responses.
-    radar.enableConfig(2500);
-    JsonDocument doc;
-    String fw;
-    bool any = false;
-    if (radar.readFirmwareVersion(fw))              { doc["firmware"] = fw; any = true; }
-    float maxDist;
-    if (radar.readMaxDistanceMeters(maxDist))       { doc["maxDistanceM"] = maxDist; any = true; }
-    uint16_t delaySec;
-    if (radar.readDisappearDelaySec(delaySec))      { doc["disappearDelaySec"] = delaySec; any = true; }
-    uint8_t interference;
-    if (radar.readPowerInterference(interference))  { doc["powerInterference"] = interference; any = true; }
-    doc["engineering"] = cfg.sensorEngineering;
-    radar.endConfig(300);   // always resume streaming
-    if (!any) {   // nothing read back -> the sensor really isn't answering
-        status = 504;
-        return "{\"error\":\"sensor not responding\"}";
-    }
-    return jsonToString(doc);
-}
-
-// The 16 per-gate trigger + 16 motionless thresholds, on demand. Separate
-// from the light config read because it's 32 serial round-trips -- fine for a
-// deliberate "load advanced tuning" tap, too heavy to fold into the settings
-// screen opening. Same permissive enter/always-exit pattern.
-void apiSensorThresholdsGet(AsyncWebServerRequest *request) {
-    if (!apiAuthOK(request)) return apiUnauthorized(request);
-    startRadarJob(request, RadarJob::THRESHOLDS_GET);
-}
-
-static String doSensorThresholdsGet(int &status) {
-    radar.enableConfig(2500);
-    JsonDocument doc;
-    JsonArray mt = doc["triggerThresholdDb"].to<JsonArray>();
-    JsonArray xt = doc["motionlessThresholdDb"].to<JsonArray>();
-    bool any = false;
-    for (uint8_t i = 0; i < 16; i++) {
-        float v;
-        if (radar.readTriggerThresholdDb(i, v)) { mt.add(v); any = true; } else mt.add(nullptr);
-        if (radar.readMotionlessThresholdDb(i, v))  { xt.add(v); any = true; } else xt.add(nullptr);
-    }
-    radar.endConfig(300);
-    if (!any) { status = 504; return "{\"error\":\"sensor not responding\"}"; }
-    return jsonToString(doc);
-}
-
-// Applies whichever fields are present; only touches the ESP's own flash
-// (cfg.json) if "engineering" is included and actually changes -- everything
-// else (thresholds, max distance, delay) lives on the sensor's own flash and
-// isn't written there unless "save":true is also sent.
-void apiSensorConfigPost(AsyncWebServerRequest *request, JsonDocument &doc) {
-    startRadarJob(request, RadarJob::CONFIG_POST, &doc);
-}
-
-// Keeps the display ticking through the ~6s it takes to write all 32
-// thresholds -- see its definition further down, next to the tick state it
-// borrows.
-static void keepDisplayTicking();
-
-static String doSensorConfigPost(int &status) {
-    JsonDocument &doc = radarJob.params;
-    String keys;
-    if (doc.size() > 0) {
-        for (JsonPairConst kv : doc.as<JsonObjectConst>()) {
-            if (keys.length()) keys += ", ";
-            keys += kv.key().c_str();
-        }
-    }
-
-    if (doc["engineering"].is<bool>()) {
-        bool eng = doc["engineering"];
-        if (eng != cfg.sensorEngineering) { cfg.sensorEngineering = eng; saveConfig(); }
-    }
-
-    bool save = doc["save"] | false;
-    bool wroteOk = true;
-    bool saved = true;
-
-    // Output mode is always applied live only -- the ESP's own recovery
-    // logic in loop() re-applies cfg.sensorEngineering on every boot, so the
-    // sensor doesn't need to remember it in its own flash.
-    if (doc["engineering"].is<bool>())
-        wroteOk &= radar.setEngineeringMode(cfg.sensorEngineering);
-    if (doc["maxDistanceM"].is<float>()) {
-        if (save) { wroteOk &= radar.setAndSaveMaxDistanceMeters(doc["maxDistanceM"]); }
-        else { radar.enableConfig(2500); wroteOk &= radar.setMaxDistanceMeters(doc["maxDistanceM"]); radar.endConfig(); }
-    }
-    if (doc["disappearDelaySec"].is<int>()) {
-        if (save) { wroteOk &= radar.setAndSaveDisappearDelaySec(doc["disappearDelaySec"]); }
-        else { radar.enableConfig(2500); wroteOk &= radar.setDisappearDelaySec(doc["disappearDelaySec"]); radar.endConfig(); }
-    }
-
-    // Threshold arrays: saveAllThresholds() handles all 32 values (including
-    // gate 15's known flash-persistence quirk) in one call -- nothing
-    // gate-specific needs handling here. Falls back to the old per-element
-    // write for a non-standard array length (anything other than exactly 16),
-    // which saveAllThresholds() doesn't support.
-    bool haveTrigger = doc["triggerThresholdDb"].is<JsonArray>() && doc["triggerThresholdDb"].as<JsonArray>().size() == 16;
-    bool haveMotionless  = doc["motionlessThresholdDb"].is<JsonArray>()  && doc["motionlessThresholdDb"].as<JsonArray>().size() == 16;
-    if (haveTrigger || haveMotionless) {
-        float triggerDb[16], motionlessDb[16];
-        if (haveTrigger) { uint8_t i = 0; for (JsonVariant v : doc["triggerThresholdDb"].as<JsonArray>()) triggerDb[i++] = v.as<float>(); }
-        if (haveMotionless)  { uint8_t i = 0; for (JsonVariant v : doc["motionlessThresholdDb"].as<JsonArray>())  motionlessDb[i++]  = v.as<float>(); }
-        if (save) {
-            saved &= radar.saveAllThresholds(haveTrigger ? triggerDb : nullptr, haveMotionless ? motionlessDb : nullptr);
-            wroteOk &= saved;
-        } else {
-            radar.enableConfig(2500);
-            if (haveTrigger) for (uint8_t i = 0; i < 16; i++) wroteOk &= radar.setTriggerThresholdDb(i, triggerDb[i]);
-            if (haveMotionless)  for (uint8_t i = 0; i < 16; i++) wroteOk &= radar.setMotionlessThresholdDb(i, motionlessDb[i]);
-            radar.endConfig();
-        }
-    } else {
-        // Non-standard array length (rare) -- old positional-from-0 behavior.
-        radar.enableConfig(2500);
-        if (doc["triggerThresholdDb"].is<JsonArray>()) {
-            uint8_t i = 0;
-            for (JsonVariant v : doc["triggerThresholdDb"].as<JsonArray>()) { if (i >= 16) break; wroteOk &= radar.setTriggerThresholdDb(i++, v.as<float>()); }
-        }
-        if (doc["motionlessThresholdDb"].is<JsonArray>()) {
-            uint8_t i = 0;
-            for (JsonVariant v : doc["motionlessThresholdDb"].as<JsonArray>()) { if (i >= 16) break; wroteOk &= radar.setMotionlessThresholdDb(i++, v.as<float>()); }
-        }
-        if (save) saved = radar.saveParameters(8000);
-        radar.endConfig();
-    }
-
-    if (keys.length()) {
-        String msg = "Sensor config changed: " + keys;
-        if (save) msg += saved ? " (saved to sensor)" : " (SAVE FAILED)";
-        if (!wroteOk) msg += " -- write error";
-        logAdd(msg);
-    }
-
-    // The log entry above is written either way -- the settings really were
-    // applied, whether or not anyone is still listening for the confirmation.
-    return String("{\"ok\":") + (wroteOk ? "true" : "false") +
-           ",\"saved\":" + (saved ? "true" : "false") + "}";
-}
-
-// Single-gate threshold write, for the app's per-gate tuning screen. Kept
-// separate from apiSensorConfigPost's array form -- that one writes gates
-// positionally from index 0, so sending a short array to change just one
-// gate would silently zero out every gate before it. This takes an explicit
-// gate index instead, so touching gate 9 can never accidentally clobber
-// gates 0-8.
 // Oldest-first array of recent event strings -- see logAdd().
 void apiLogGet(AsyncWebServerRequest *request) {
     if (!apiAuthOK(request)) return apiUnauthorized(request);
@@ -2320,166 +2211,6 @@ void apiLogGet(AsyncWebServerRequest *request) {
     request->send(200, "application/json", jsonToString(doc));
 }
 
-void apiSensorGatePost(AsyncWebServerRequest *request, JsonDocument &doc) {
-    if (!doc["gate"].is<int>()) {
-        request->send(400, "application/json", "{\"error\":\"bad json\"}"); return;
-    }
-    int gate = doc["gate"];
-    if (gate < 0 || gate > 15) {
-        request->send(400, "application/json", "{\"error\":\"gate must be 0-15\"}"); return;
-    }
-    startRadarJob(request, RadarJob::GATE_POST, &doc);
-}
-
-static String doSensorGatePost(int &status) {
-    JsonDocument &doc = radarJob.params;
-    int gate = doc["gate"];
-    bool save = doc["save"] | false;
-    bool ok = true;
-    if (save) {
-        // setAndSaveTriggerThresholdDb()/setAndSaveMotionlessThresholdDb() each do
-        // their own set-and-persist in one call (including routing gate 15's
-        // motionless threshold through its own known-quirk workaround
-        // automatically) -- nothing gate-15-specific needs handling here.
-        if (doc["triggerThresholdDb"].is<float>())
-            ok &= radar.setAndSaveTriggerThresholdDb((uint8_t)gate, doc["triggerThresholdDb"]);
-        if (doc["motionlessThresholdDb"].is<float>())
-            ok &= radar.setAndSaveMotionlessThresholdDb((uint8_t)gate, doc["motionlessThresholdDb"]);
-    } else {
-        // Live-only: no persistence attempted, so no quirk to route around.
-        radar.enableConfig(2500);
-        if (doc["triggerThresholdDb"].is<float>())
-            ok &= radar.setTriggerThresholdDb((uint8_t)gate, doc["triggerThresholdDb"]);
-        if (doc["motionlessThresholdDb"].is<float>())
-            ok &= radar.setMotionlessThresholdDb((uint8_t)gate, doc["motionlessThresholdDb"]);
-        radar.endConfig();
-    }
-
-    String msg = "Gate " + String(gate) + " threshold changed";
-    if (save) msg += ok ? " (saved to sensor)" : " (SAVE FAILED)";
-    logAdd(msg);
-
-    return String("{\"ok\":") + (ok ? "true" : "false") +
-           ",\"saved\":" + (ok ? "true" : "false") + "}";
-}
-
-// Starts calibration and returns immediately -- the actual run (up to 120s,
-// the sensor must stay in config mode throughout or it stops) is driven from
-// loop() (see the "calRunning" block near the bottom of loop()), not this
-// handler. This used to block here for the whole run, which tied up the
-// ESP8266's single-request web server AND froze renderAll()/MQTT/NTP for up
-// to 120s, since they all live in the same loop() as httpServer.handleClient().
-//
-// 120s cap raised from the original 20s (then 60s): the reference example
-// this library ships polls calibrationProgress() with NO time cap at all
-// (just until 100% or a real comms failure), because how long the sensor's
-// own calibration takes isn't something the host can predict -- it depends
-// on the room. Both 20s and 60s cut off runs that were still legitimately
-// progressing (seen stuck at 14%, then 75%, with no communication errors at
-// all -- the consecutive-miss counter in loop() already independently guards
-// against a truly dead link, so this cap only needs to be a generous backstop
-// against an endless run, not a tight budget).
-void apiSensorCalibratePost(AsyncWebServerRequest *request, JsonDocument &doc) {
-    startRadarJob(request, RadarJob::CALIBRATE, &doc);
-}
-
-// Entering config mode and issuing the start command is itself a couple of
-// seconds of UART, so even "kick it off and return" belongs in loop(). Once
-// started, radarBusy stays held for the whole run -- released by the poll block
-// at the bottom of loop() when the run ends, which is also why calRunning is no
-// longer the concurrency gate it was informally doubling as: radarBusy is, and
-// calRunning now just says which phase the progress endpoint should report.
-static String doSensorCalibrate(int &status) {
-    JsonDocument &doc = radarJob.params;
-    uint8_t trig  = doc["trigger"] | 3;
-    uint8_t hold  = doc["hold"]    | 3;
-    uint8_t micro = doc["micro"]   | 3;
-
-    logAdd("Calibration started (trigger=" + String(trig) + " hold=" + String(hold) + " micro=" + String(micro) + ")");
-    radar.enableConfig(2500);
-    radar.startCalibration(trig, hold, micro);
-    calRunning = true;
-    calDone = false;
-    calPercent = 0;
-    calGotAnyProgress = false;
-    calConsecutiveMisses = 0;
-    calGotInterference = false;
-    calStartMs = millis();
-    calLastPollMs = calStartMs;   // first poll in loop() waits one interval, same as the old delay(500) pacing
-    // If the client vanished we still leave the run going -- it's the sensor's
-    // own multi-second job now, loop() drives it to completion and releases
-    // radarBusy, and the app can pick the result up from the progress endpoint
-    // when it comes back.
-    return "{\"ok\":true}";
-}
-
-// Instant -- just reports whatever loop()'s calibration poll last learned.
-// Touches no UART, so no lock: the app can poll this freely mid-run.
-void apiSensorCalibrateProgressGet(AsyncWebServerRequest *request) {
-    if (!apiAuthOK(request)) return apiUnauthorized(request);
-    JsonDocument resp;
-    resp["running"] = calRunning;
-    resp["done"] = calDone;
-    resp["percent"] = calPercent;
-    if (calDone) {
-        resp["ok"] = calGotAnyProgress && calPercent >= 100;
-        if (calGotInterference) {
-            resp["interference"] = calInterference;
-            if (calInterference) resp["interferenceGates"] = calInterferenceGates;
-        }
-    }
-    request->send(200, "application/json", jsonToString(resp));
-}
-
-void apiSensorAutoGainPost(AsyncWebServerRequest *request) {
-    if (!apiAuthOK(request)) return apiUnauthorized(request);
-    startRadarJob(request, RadarJob::AUTOGAIN);
-}
-
-static String doSensorAutoGain(int &status) {
-    radar.enableConfig(2500);
-    radar.startAutoGain();
-    bool done = radar.autoGainDone(5000);
-    radar.endConfig();
-    return String("{\"ok\":") + (done ? "true" : "false") + "}";
-}
-
-// Drives whatever the handlers parked. Called once per loop() -- this is the
-// only place radar config-mode exchanges happen now, which is the whole point:
-// here, taking six seconds is merely slow, not fatal.
-void serviceRadarJob() {
-    if (radarJob.kind == RadarJob::NONE || radarBusy) return;
-
-    RadarJob::Kind kind = radarJob.kind;
-    AsyncWebServerRequest *req = radarJob.req;
-    int status = 200;
-    String body;
-
-    radarBusy = true;
-    switch (kind) {
-        case RadarJob::CONFIG_GET:     body = doSensorConfigGet(status); break;
-        case RadarJob::THRESHOLDS_GET: body = doSensorThresholdsGet(status); break;
-        case RadarJob::CONFIG_POST:    body = doSensorConfigPost(status); break;
-        case RadarJob::GATE_POST:      body = doSensorGatePost(status); break;
-        case RadarJob::AUTOGAIN:       body = doSensorAutoGain(status); break;
-        case RadarJob::CALIBRATE:      body = doSensorCalibrate(status); break;
-        default: break;
-    }
-    // Calibration keeps the radar for its whole run; everything else is done.
-    if (kind != RadarJob::CALIBRATE) radarBusy = false;
-
-    // Clear the slot before replying, so the reply itself can't race a new
-    // request into a half-finished job.
-    bool clientStillThere = (radarJob.req != nullptr);
-    radarJob.kind = RadarJob::NONE;
-    radarJob.req = nullptr;
-    radarJob.params.clear();
-
-    // req is only safe to touch if the disconnect callback never fired -- the
-    // server frees the request there, and these exchanges run long enough for
-    // a client to genuinely give up partway.
-    if (clientStillThere && req) req->send(status, "application/json", body);
-}
 
 // ── OTA firmware upload ──
 //
@@ -2595,31 +2326,96 @@ const char *modeName(int m) {
     return m == MODE_SUN ? "sun" : m == MODE_SCHEDULE ? "schedule" : "manual";
 }
 
+// The chip ID never changes, so this is built once. Used as the MQTT client
+// ID, the topic-tree prefix, and the HA discovery device identifier -- one
+// source of truth for "which physical clock is this" everywhere MQTT cares.
+// Without this, two clocks on the same broker collide three separate ways:
+// same client ID (the broker disconnects whichever connected first every
+// time the other reconnects), same state/command topics (each one's data
+// overwrites the other's, and a command lands on both at once), and the
+// same discovery obj_id (entity_ids collide, HA silently suffixes one of
+// them _2 instead of naming it after its own device).
+const char *mqttTopicBase() {
+    static char base[24] = "";
+    if (!base[0]) snprintf(base, sizeof(base), "clockwise_%x", ESP.getChipId());
+    return base;
+}
+
+// Builds "clock/<base>/<suffix>" into a shared static buffer -- fine as long
+// as each call site uses the result immediately (as a publish/subscribe
+// argument) rather than holding onto it or nesting two calls in one
+// expression, which is how every call site here uses it.
+const char *ct(const char *suffix) {
+    static char buf[64];
+    snprintf(buf, sizeof(buf), "clock/%s/%s", mqttTopicBase(), suffix);
+    return buf;
+}
+
 void mqttCallback(char *topic, byte *payload, unsigned int len) {
     String msg; msg.reserve(len);
     for (unsigned int i = 0; i < len; i++) msg += (char)payload[i];
     String t(topic);
 
-    if (t == "clock/cmd") {
+    if (t == ct("cmd")) {
         if (msg == "sync")          ntpSync();
-        else if (msg == "reboot")   { mqtt.publish("clock/status", "offline", true); delay(200); ESP.restart(); }
-    } else if (t == "clock/config") {
+        else if (msg == "reboot")   { mqtt.publish(ct("status"), "offline", true); delay(200); ESP.restart(); }
+    } else if (t == ct("config")) {
         JsonDocument doc;
         if (!deserializeJson(doc, msg)) applyConfigJson(doc);
     }
     // Per-entity command topics for Home Assistant's number/select/switch
     // entities -- each carries a bare value, wrapped into a config-apply here so
     // HA needs no JSON templates. Echo state back so HA reflects the change.
-    else if (t == "clock/set/brightness") {
+    else if (t == ct("set/brightness")) {
         JsonDocument d; d["mode"] = MODE_MANUAL; d["manual"] = msg.toInt();
         applyConfigJson(d); mqttPublishState();
-    } else if (t == "clock/set/mode") {
+    } else if (t == ct("set/mode")) {
         int m = msg == "sun" ? MODE_SUN : msg == "schedule" ? MODE_SCHEDULE : MODE_MANUAL;
         JsonDocument d; d["mode"] = m; applyConfigJson(d); mqttPublishState();
-    } else if (t == "clock/set/logo") {
+    } else if (t == ct("set/logo")) {
         JsonDocument d; d["logo"] = (msg == "ON"); applyConfigJson(d); mqttPublishState();
-    } else if (t == "clock/set/dim") {
-        JsonDocument d; d["presenceDim"] = (msg == "ON"); applyConfigJson(d); mqttPublishState();
+    }
+    // The minimum-brightness floor. Unlike set/brightness above, these do NOT
+    // force manual mode -- the floor is only meaningful while an automatic
+    // mode is driving, so an automation nudging it must not knock the clock
+    // out of sun/schedule as a side effect.
+    else if (t == ct("set/minbright")) {
+        // Set directly rather than through applyConfigJson(), specifically to
+        // avoid its saveConfig() at the end.
+        //
+        // This value is not a setting. It is a live reading relayed from
+        // another device's light sensor, and Home Assistant rewrites it every
+        // time that reading moves -- which, with a light sensor in a room
+        // where someone turns a lamp on, is many times a minute. Persisting
+        // each one meant a flash write per update on a part rated for a
+        // finite number of them, to save a number that is stale seconds later
+        // and, since the floor only applies while Home Assistant is actively
+        // writing it, is never read back after a reboot anyway.
+        //
+        // Keeping it in RAM costs nothing: a clock that reboots comes back
+        // with the floor not applying (minFloorStale() is true until the next
+        // MQTT write), which is exactly the intended behaviour.
+        cfg.minPct = constrain((int)msg.toInt(), 0, 100);
+        // These two lines are the only thing in the firmware that marks the
+        // floor as being driven from outside, and therefore the only thing
+        // that makes it apply at all.
+        lastFloorMqttMs = millis();
+        // Re-apply straight away. applyConfigJson() used to do this on the way
+        // out; skipping it for the flash-write reason above means doing this
+        // part by hand, or the new floor would sit unused until the next
+        // scheduler tick.
+        {
+            int h,m2,s2,dd,mo,yr,dw; bool pm;
+            if (cfg.mode != MODE_MANUAL && rtcReadAll(h,pm,m2,s2,dd,mo,yr,dw)) {
+                updateSchedule((h % 12) + (pm ? 12 : 0), m2, yr, mo, dd, true);
+            }
+        }
+        mqttPublishState();
+    } else if (t == ct("set/minenable")) {
+        JsonDocument d; d["minEnabled"] = (msg == "ON");
+        applyConfigJson(d);
+        lastFloorMqttMs = millis();
+        mqttPublishState();
     }
 }
 
@@ -2630,27 +2426,22 @@ void mqttPublishState() {
     // a char[] never touches the heap at all.
     char nb[16];
 
-    mqtt.publish("clock/status",     "online", true);
+    mqtt.publish(ct("status"),     "online", true);
     snprintf(nb, sizeof(nb), "%d", brightness);
-    mqtt.publish("clock/brightness", nb);
-    mqtt.publish("clock/mode",       modeName(cfg.mode), true);
-    mqtt.publish("clock/logo",       cfg.logoOn ? "ON" : "OFF", true);
-    mqtt.publish("clock/dim",        cfg.presenceDimEnabled ? "ON" : "OFF", true);
-    // Radar signals -- the useful ones for automations (the raw energy gates
-    // stay in the app; see the plan). distance is metres, blanked when clear.
-    auto mqttReading = radar.read();
-    mqtt.publish("clock/presence",   presenceDetected ? "ON" : "OFF");
-    mqtt.publish("clock/moving",     mqttReading.moving ? "ON" : "OFF");
-    mqtt.publish("clock/still",      mqttReading.still ? "ON" : "OFF");
-    if (presenceDetected) snprintf(nb, sizeof(nb), "%.2f", mqttReading.distanceCm / 100.0);
-    mqtt.publish("clock/distance",   presenceDetected ? nb : "0");
-    mqtt.publish("clock/lastsync",   lastSyncStr.c_str(), true);
+    mqtt.publish(ct("brightness"), nb);
+    mqtt.publish(ct("mode"),       modeName(cfg.mode), true);
+    snprintf(nb, sizeof(nb), "%d", cfg.minPct);
+    mqtt.publish(ct("minbright"),  nb, true);
+    mqtt.publish(ct("minenable"),  cfg.minEnabled ? "ON" : "OFF", true);
+    mqtt.publish(ct("minstale"),   minFloorStale() ? "ON" : "OFF", true);
+    mqtt.publish(ct("logo"),       cfg.logoOn ? "ON" : "OFF", true);
+    mqtt.publish(ct("lastsync"),   lastSyncStr.c_str(), true);
     snprintf(nb, sizeof(nb), "%ld", (long)WiFi.RSSI());
-    mqtt.publish("clock/rssi",       nb);
+    mqtt.publish(ct("rssi"),       nb);
     snprintf(nb, sizeof(nb), "%lu", millis() / 60000);
-    mqtt.publish("clock/uptime",     nb);
+    mqtt.publish(ct("uptime"),     nb);
     snprintf(nb, sizeof(nb), "%u", ESP.getFreeHeap());
-    mqtt.publish("clock/freeheap",   nb);
+    mqtt.publish(ct("freeheap"),   nb);
     // The live time/date/day the physical display is showing -- what the HA
     // clock-face card renders so it stays in sync with the real clock. Time is
     // 12-hour (no leading zero on the hour) to match the display; date is
@@ -2660,15 +2451,16 @@ void mqttPublishState() {
         if (rtcReadAll(h,pm,m,s,dd,mo,yr,dw)) {
             char tb[8];  snprintf(tb, sizeof(tb), "%d:%02d", h, m);          // h is already 12h (1-12)
             char db[12]; snprintf(db, sizeof(db), "%04d-%02d-%02d", yr, mo, dd);
-            mqtt.publish("clock/time", tb, true);
-            mqtt.publish("clock/date", db, true);
+            mqtt.publish(ct("time"), tb, true);
+            mqtt.publish(ct("date"), db, true);
             snprintf(nb, sizeof(nb), "%d", (dw == 0) ? 7 : dw);
-            mqtt.publish("clock/dow",  nb, true);   // 1=Mon..7=Sun
-            mqtt.publish("clock/ampm", pm ? "PM" : "AM", true);
+            mqtt.publish(ct("dow"),  nb, true);   // 1=Mon..7=Sun
+            mqtt.publish(ct("ampm"), pm ? "PM" : "AM", true);
+            mqtt.publish(ct("zeropad"), cfg.zeroPadMin ? "ON" : "OFF", true);
         }
     }
-    mqtt.publish("clock/ip",         WiFi.localIP().toString().c_str(), true);
-    mqtt.publish("clock/fw",         FW_VERSION, true);
+    mqtt.publish(ct("ip"),         WiFi.localIP().toString().c_str(), true);
+    mqtt.publish(ct("fw"),         FW_VERSION, true);
 }
 
 // ── Home Assistant MQTT auto-discovery ──
@@ -2689,10 +2481,7 @@ void mqttPublishState() {
 void publishDisc(const char *comp, const char *obj, const char *body) {
     static char topic[96];
     static char payload[768];
-
-    // The chip ID never changes, so this is built once.
-    static char base[24] = "";
-    if (!base[0]) snprintf(base, sizeof(base), "clockwise_%x", ESP.getChipId());
+    const char *base = mqttTopicBase();
 
     // The device block is rebuilt every call, not cached: cfg.deviceName can be
     // changed at runtime, and rediscovery on the next MQTT reconnect is how that
@@ -2704,116 +2493,136 @@ void publishDisc(const char *comp, const char *obj, const char *body) {
              base, cfg.deviceName);
 
     snprintf(topic, sizeof(topic), "homeassistant/%s/%s/%s/config", comp, base, obj);
-    // obj_id gives a deterministic entity_id (<domain>.clockwise_<obj>) so the
-    // Lovelace card can find it.
+    // obj_id keyed on the same per-chip base as everything else -- it used to
+    // be a bare "clockwise_<obj>" shared by every clock, which collided the
+    // same way the state topics did: two boards' entity_ids landed on the
+    // same string, and HA silently disambiguated one of them with a "_2"
+    // suffix instead of naming it after its own device.
     snprintf(payload, sizeof(payload),
-             "{%s,\"uniq_id\":\"%s_%s\",\"obj_id\":\"clockwise_%s\""
-             ",\"avty_t\":\"clock/status\",\"pl_avail\":\"online\""
+             "{%s,\"uniq_id\":\"%s_%s\",\"obj_id\":\"%s_%s\""
+             ",\"avty_t\":\"clock/%s/status\",\"pl_avail\":\"online\""
              ",\"pl_not_avail\":\"offline\",%s}",
-             body, base, obj, obj, dev);
+             body, base, obj, base, obj, base, dev);
     mqtt.publish(topic, payload, true);
 }
 
 void publishDiscovery() {
-    // radar
-    publishDisc("binary_sensor", "presence", "\"name\":\"Presence\",\"stat_t\":\"clock/presence\",\"dev_cla\":\"occupancy\",\"pl_on\":\"ON\",\"pl_off\":\"OFF\"");
-    publishDisc("binary_sensor", "moving",   "\"name\":\"Moving\",\"stat_t\":\"clock/moving\",\"dev_cla\":\"motion\",\"pl_on\":\"ON\",\"pl_off\":\"OFF\"");
-    publishDisc("binary_sensor", "still",    "\"name\":\"Still present\",\"stat_t\":\"clock/still\",\"pl_on\":\"ON\",\"pl_off\":\"OFF\"");
-    publishDisc("sensor",        "distance", "\"name\":\"Distance\",\"stat_t\":\"clock/distance\",\"unit_of_meas\":\"m\",\"dev_cla\":\"distance\"");
+    const char *b = mqttTopicBase();
+    char body[220];
+
     // clock controls
-    publishDisc("number", "brightness", "\"name\":\"Brightness\",\"stat_t\":\"clock/brightness\",\"cmd_t\":\"clock/set/brightness\",\"min\":0,\"max\":100,\"unit_of_meas\":\"%\",\"ic\":\"mdi:brightness-6\"");
-    publishDisc("select", "mode",       "\"name\":\"Mode\",\"stat_t\":\"clock/mode\",\"cmd_t\":\"clock/set/mode\",\"options\":[\"manual\",\"schedule\",\"sun\"]");
-    publishDisc("switch", "logo",       "\"name\":\"Logo LED\",\"stat_t\":\"clock/logo\",\"cmd_t\":\"clock/set/logo\",\"pl_on\":\"ON\",\"pl_off\":\"OFF\",\"ic\":\"mdi:led-on\"");
-    publishDisc("switch", "dim",        "\"name\":\"Dim when empty\",\"stat_t\":\"clock/dim\",\"cmd_t\":\"clock/set/dim\",\"pl_on\":\"ON\",\"pl_off\":\"OFF\"");
+    snprintf(body, sizeof(body), "\"name\":\"Brightness\",\"stat_t\":\"clock/%s/brightness\",\"cmd_t\":\"clock/%s/set/brightness\",\"min\":0,\"max\":100,\"unit_of_meas\":\"%%\",\"ic\":\"mdi:brightness-6\"", b, b);
+    publishDisc("number", "brightness", body);
+    snprintf(body, sizeof(body), "\"name\":\"Mode\",\"stat_t\":\"clock/%s/mode\",\"cmd_t\":\"clock/%s/set/mode\",\"options\":[\"manual\",\"schedule\",\"sun\"]", b, b);
+    publishDisc("select", "mode", body);
+    // The floor pair. Point of these two existing at all: this clock has no
+    // light sensor, so the only way it can react to room light is an HA
+    // automation writing these from some other device's reading.
+    snprintf(body, sizeof(body), "\"name\":\"Minimum brightness\",\"stat_t\":\"clock/%s/minbright\",\"cmd_t\":\"clock/%s/set/minbright\",\"min\":0,\"max\":100,\"unit_of_meas\":\"%%\",\"ic\":\"mdi:brightness-4\"", b, b);
+    publishDisc("number", "minbright", body);
+    snprintf(body, sizeof(body), "\"name\":\"Minimum brightness enabled\",\"stat_t\":\"clock/%s/minenable\",\"cmd_t\":\"clock/%s/set/minenable\",\"pl_on\":\"ON\",\"pl_off\":\"OFF\",\"ic\":\"mdi:brightness-4\"", b, b);
+    publishDisc("switch", "minenable", body);
+    snprintf(body, sizeof(body), "\"name\":\"Brightness floor stale\",\"stat_t\":\"clock/%s/minstale\",\"pl_on\":\"ON\",\"pl_off\":\"OFF\",\"dev_cla\":\"problem\",\"ent_cat\":\"diagnostic\"", b);
+    publishDisc("binary_sensor", "minstale", body);
+    snprintf(body, sizeof(body), "\"name\":\"Logo LED\",\"stat_t\":\"clock/%s/logo\",\"cmd_t\":\"clock/%s/set/logo\",\"pl_on\":\"ON\",\"pl_off\":\"OFF\",\"ic\":\"mdi:led-on\"", b, b);
+    publishDisc("switch", "logo", body);
     // buttons
-    publishDisc("button", "sync",   "\"name\":\"Sync time\",\"cmd_t\":\"clock/cmd\",\"pl_prs\":\"sync\",\"ic\":\"mdi:clock-check\"");
-    publishDisc("button", "reboot", "\"name\":\"Reboot\",\"cmd_t\":\"clock/cmd\",\"pl_prs\":\"reboot\",\"dev_cla\":\"restart\"");
+    snprintf(body, sizeof(body), "\"name\":\"Sync time\",\"cmd_t\":\"clock/%s/cmd\",\"pl_prs\":\"sync\",\"ic\":\"mdi:clock-check\"", b);
+    publishDisc("button", "sync", body);
+    snprintf(body, sizeof(body), "\"name\":\"Reboot\",\"cmd_t\":\"clock/%s/cmd\",\"pl_prs\":\"reboot\",\"dev_cla\":\"restart\"", b);
+    publishDisc("button", "reboot", body);
     // diagnostics
-    publishDisc("binary_sensor", "online",  "\"name\":\"Online\",\"stat_t\":\"clock/status\",\"dev_cla\":\"connectivity\",\"pl_on\":\"online\",\"pl_off\":\"offline\",\"ent_cat\":\"diagnostic\"");
-    publishDisc("sensor", "rssi",     "\"name\":\"WiFi signal\",\"stat_t\":\"clock/rssi\",\"unit_of_meas\":\"dBm\",\"dev_cla\":\"signal_strength\",\"ent_cat\":\"diagnostic\"");
-    publishDisc("sensor", "uptime",   "\"name\":\"Uptime\",\"stat_t\":\"clock/uptime\",\"unit_of_meas\":\"min\",\"ent_cat\":\"diagnostic\"");
-    publishDisc("sensor", "freeheap", "\"name\":\"Free memory\",\"stat_t\":\"clock/freeheap\",\"unit_of_meas\":\"B\",\"ent_cat\":\"diagnostic\"");
-    publishDisc("sensor", "resetreason", "\"name\":\"Last restart reason\",\"stat_t\":\"clock/resetreason\",\"ent_cat\":\"diagnostic\"");
+    snprintf(body, sizeof(body), "\"name\":\"Online\",\"stat_t\":\"clock/%s/status\",\"dev_cla\":\"connectivity\",\"pl_on\":\"online\",\"pl_off\":\"offline\",\"ent_cat\":\"diagnostic\"", b);
+    publishDisc("binary_sensor", "online", body);
+    snprintf(body, sizeof(body), "\"name\":\"WiFi signal\",\"stat_t\":\"clock/%s/rssi\",\"unit_of_meas\":\"dBm\",\"dev_cla\":\"signal_strength\",\"ent_cat\":\"diagnostic\"", b);
+    publishDisc("sensor", "rssi", body);
+    snprintf(body, sizeof(body), "\"name\":\"Uptime\",\"stat_t\":\"clock/%s/uptime\",\"unit_of_meas\":\"min\",\"ent_cat\":\"diagnostic\"", b);
+    publishDisc("sensor", "uptime", body);
+    snprintf(body, sizeof(body), "\"name\":\"Free memory\",\"stat_t\":\"clock/%s/freeheap\",\"unit_of_meas\":\"B\",\"ent_cat\":\"diagnostic\"", b);
+    publishDisc("sensor", "freeheap", body);
+    snprintf(body, sizeof(body), "\"name\":\"Last restart reason\",\"stat_t\":\"clock/%s/resetreason\",\"ent_cat\":\"diagnostic\"", b);
+    publishDisc("sensor", "resetreason", body);
     // The clock's own displayed time/date/day -- read by the custom clock-face
     // card. Diagnostic category so they don't clutter the main device view.
-    publishDisc("sensor", "time", "\"name\":\"Displayed time\",\"stat_t\":\"clock/time\",\"ent_cat\":\"diagnostic\"");
-    publishDisc("sensor", "date", "\"name\":\"Displayed date\",\"stat_t\":\"clock/date\",\"ent_cat\":\"diagnostic\"");
-    publishDisc("sensor", "dow",  "\"name\":\"Day of week\",\"stat_t\":\"clock/dow\",\"ent_cat\":\"diagnostic\"");
+    snprintf(body, sizeof(body), "\"name\":\"Displayed time\",\"stat_t\":\"clock/%s/time\",\"ent_cat\":\"diagnostic\"", b);
+    publishDisc("sensor", "time", body);
+    snprintf(body, sizeof(body), "\"name\":\"Displayed date\",\"stat_t\":\"clock/%s/date\",\"ent_cat\":\"diagnostic\"", b);
+    publishDisc("sensor", "date", body);
+    snprintf(body, sizeof(body), "\"name\":\"Day of week\",\"stat_t\":\"clock/%s/dow\",\"ent_cat\":\"diagnostic\"", b);
+    publishDisc("sensor", "dow", body);
+    // So the clock-face card can match the physical clock's minute formatting
+    // exactly instead of hardcoding the no-leading-zero style.
+    snprintf(body, sizeof(body), "\"name\":\"Leading zero on minutes\",\"stat_t\":\"clock/%s/zeropad\",\"ent_cat\":\"diagnostic\"", b);
+    publishDisc("binary_sensor", "zeropad", body);
 }
 
 unsigned long lastMqttAttempt = 0;
+unsigned long lastMqttPublish = 0;
+
+// mqtt.connect() blocks loop(), and with it the colon and the whole display,
+// for its full timeout when the broker's machine is off. So ask in the
+// background first and only connect once something has answered.
+enum ProbeState : uint8_t { PROBE_IDLE, PROBE_WAIT, PROBE_OK, PROBE_FAIL };
+volatile ProbeState probeState = PROBE_IDLE;
+AsyncClient brokerProbe;
+
+bool mqttBrokerAnswers() {
+    if (probeState == PROBE_IDLE) {
+        if (millis() - lastMqttAttempt < 5000) return false;
+        lastMqttAttempt = millis();
+        // These run in system context: set a flag, leave the rest to loop().
+        brokerProbe.onConnect([](void *, AsyncClient *) { probeState = PROBE_OK; });
+        brokerProbe.onError([](void *, AsyncClient *, err_t) { probeState = PROBE_FAIL; });
+        brokerProbe.close(true);
+        probeState = PROBE_WAIT;
+        if (!brokerProbe.connect(cfg.mqttHost, cfg.mqttPort)) probeState = PROBE_FAIL;
+        return false;
+    }
+    if (probeState == PROBE_WAIT && millis() - lastMqttAttempt < 3000) return false;
+    const bool ok = probeState == PROBE_OK;
+    brokerProbe.close(true);
+    probeState = PROBE_IDLE;
+    lastMqttAttempt = millis();
+    return ok;
+}
 
 void mqttReconnect() {
     if (strlen(cfg.mqttHost) == 0) return;         // no broker configured yet
     if (WiFi.status() != WL_CONNECTED) return;
-    if (millis() - lastMqttAttempt < 5000) return;
-    lastMqttAttempt = millis();
+    if (!mqttBrokerAnswers()) return;
 
     mqtt.setServer(cfg.mqttHost, cfg.mqttPort);
     Serial.printf("MQTT: connecting to %s:%d...\n", cfg.mqttHost, cfg.mqttPort);
+    // Client ID used to be the bare literal "clockwise" -- shared by every
+    // clock on the same broker. MQTT brokers disconnect whichever client was
+    // already using a client ID the moment a second one connects with the
+    // same ID, so two boards on one broker would fight: each reconnect
+    // attempt (they retry independently) would kick the other one offline,
+    // in a loop, neither ever staying connected for long. mqttTopicBase() is
+    // unique per chip, so this can never collide.
+    const char *clientId = mqttTopicBase();
     bool ok = strlen(cfg.mqttUser) > 0
-        ? mqtt.connect("clockwise", cfg.mqttUser, cfg.mqttPass, "clock/status", 0, true, "offline")
-        : mqtt.connect("clockwise", "clock/status", 0, true, "offline");
+        ? mqtt.connect(clientId, cfg.mqttUser, cfg.mqttPass, ct("status"), 0, true, "offline")
+        : mqtt.connect(clientId, ct("status"), 0, true, "offline");
     if (ok) {
-        mqtt.subscribe("clock/cmd");
-        mqtt.subscribe("clock/config");
-        mqtt.subscribe("clock/set/brightness");
-        mqtt.subscribe("clock/set/mode");
-        mqtt.subscribe("clock/set/logo");
-        mqtt.subscribe("clock/set/dim");
-        mqtt.publish("clock/resetreason", ESP.getResetReason().c_str(), true);
+        lastMqttPublish = millis();
+        mqtt.subscribe(ct("cmd"));
+        mqtt.subscribe(ct("config"));
+        mqtt.subscribe(ct("set/brightness"));
+        mqtt.subscribe(ct("set/minbright"));
+        mqtt.subscribe(ct("set/minenable"));
+        mqtt.subscribe(ct("set/mode"));
+        mqtt.subscribe(ct("set/logo"));
+        mqtt.publish(ct("resetreason"), ESP.getResetReason().c_str(), true);
         publishDiscovery();   // announce all entities to Home Assistant (retained)
         mqttPublishState();
     }
 }
 
 unsigned long lastTick = 0;
-unsigned long lastMqttPublish = 0;
 
 bool btnPressed  = false;
 bool colonBlankedThisSec = false;
-
-// Given to the radar driver via onIdle(), so the clock keeps ticking through
-// every wait inside it -- a bulk threshold save is ~6.2s, and without this the
-// display simply stops for the duration.
-//
-// Two things measured on the real clock shaped this, both of which contradicted
-// the obvious guess:
-//
-//   - Hooking only the gap between threshold writes barely helped. The 31
-//     writes take 19ms each, ~0.6s of the 6.2s total; the other ~5.6s is spent
-//     waiting for the sensor's flash commit and for config mode to open and
-//     close. Hence onIdle() covering every wait in the driver, not just writes.
-//
-//   - Redrawing the time is not enough on its own. The display shows hours and
-//     minutes, which don't change inside a six-second window anyway -- the only
-//     thing visibly moving is the colon blinking. So both halves of the blink
-//     have to run here, the "on" at the second boundary and the "off" 800ms in.
-//     Doing only the first left the colon lit solid, which reads as a frozen
-//     clock exactly like no redraw at all.
-//
-// Deliberately the bare minimum otherwise. NOT the full tick from loop(), which
-// also runs the brightness schedule, the daily NTP sync and the
-// scheduled-restart check -- none of which should fire re-entrantly from inside
-// a half-finished sensor write. Touches the RTC over I2C and the shift
-// registers, never the radar's UART.
-static void keepDisplayTicking() {
-    if (manualMode || btnPressed) return;
-    unsigned long now = millis();
-    if (colonOn && !colonBlankedThisSec && now - lastTick >= 800) {
-        colonBlankedThisSec = true;
-        colonOn = false;
-        frame[COLON_OUT] = false;   // cheap direct frame edit, no full recompute
-        shiftFrame();
-        return;
-    }
-    if (now - lastTick < 1000) return;
-    lastTick = now;
-    colonOn = true;
-    colonBlankedThisSec = false;
-    int h, m, s, dd, mo, yr, dw; bool pm;
-    if (rtcReadAll(h, pm, m, s, dd, mo, yr, dw)) renderAll(h, m, dd, mo, yr, (dw == 0) ? 7 : dw);
-}
 
 unsigned long btnPressStart = 0;
 // Whole seconds the button has been held, capped at BTN_ABORT. Drives both
@@ -2828,11 +2637,112 @@ void apiDebugCmdPost(AsyncWebServerRequest *request, JsonDocument &doc);   // de
 // itself, this only logs it.
 WiFiEventHandler wifiGotIpHandler, wifiDisconnectedHandler;
 
+// ---------------------------------------------------------------------------
+// Boot animation, ported from the C3 build for identical behavior across
+// both boards -- see that file's own comment for the full reasoning: center-
+// out rings from the colon outward, shuffled within each ring for a sparkle
+// rather than a clean sweep, brightness ramping continuously across the
+// whole thing so lighting-in and brightening read as one motion. Adapted to
+// this board's globals: frame[]/shiftFrame() write straight to hardware
+// rather than through an explicit buffer parameter, and setDuty()/
+// dutyForPct() replace display_set_brightness()/brightness_level_for_pct().
+// ---------------------------------------------------------------------------
+void playBootAnimation() {
+    int h, m, s, dd, mo, yr, dw; bool pm;
+    int h24 = 0, minute = 0, yr4 = 2026, moN = 1, ddN = 1, dowSD = 1;
+    if (rtcReadAll(h, pm, m, s, dd, mo, yr, dw)) {
+        h24 = (h % 12) + (pm ? 12 : 0);
+        minute = m; yr4 = yr; moN = mo; ddN = dd; dowSD = (dw == 0) ? 7 : dw;
+    }
+    // Not updateSchedule(): that early-returns in Manual mode and does nothing,
+    // which meant the animation ramped toward whatever `brightness` happened to
+    // be left at from the pre-loadConfig() setBrightness() call in setup() --
+    // the wrong value in Manual mode specifically, visible as the animation
+    // ramping to the wrong (usually much brighter) level and then visibly
+    // snapping down once `brightness = cfg.manualPct;` ran after this returned.
+    // modeTargetPct() resolves the real target for all three modes directly.
+    int target_pct = modeTargetPct(h24, minute, yr4, moN, ddN);
+    brightness = target_pct;
+
+    // Dark before anything touches the chain -- renderAll() below writes the
+    // real target content straight to hardware via its own shiftFrame() call,
+    // and without this the instant of that write would be visible at
+    // whatever duty updateSchedule() just set.
+    setDuty(0);
+
+    int h12 = h24 % 12; if (h12 == 0) h12 = 12;
+    renderAll(h12, minute, ddN, moN, yr4, dowSD);
+    bool target[NUM_OUTPUTS];
+    memcpy(target, frame, sizeof(target));
+    clearFrame();
+
+    const int dow = dowSD - 1;   // 0=Monday, matching DOW[]'s own index
+    int rings[5][32];
+    int ringN[5] = {0};
+    rings[0][ringN[0]++] = COLON_OUT;
+    { int *r = rings[1];
+      r[ringN[1]++] = H1_b; r[ringN[1]++] = H1_c;
+      for (int i = 0; i < 7; i++) r[ringN[1]++] = H2seg[i];
+      for (int i = 0; i < 7; i++) r[ringN[1]++] = M1seg[i];
+      for (int i = 0; i < 7; i++) r[ringN[1]++] = M2seg[i]; }
+    { int *r = rings[2];
+      for (int i = 0; i < 7; i++) r[ringN[2]++] = D1seg[i];
+      for (int i = 0; i < 7; i++) r[ringN[2]++] = D2seg[i];
+      r[ringN[2]++] = O1_b; r[ringN[2]++] = O1_c;
+      for (int i = 0; i < 7; i++) r[ringN[2]++] = O2seg[i]; }
+    { int *r = rings[3];
+      for (int i = 0; i < 7; i++) r[ringN[3]++] = Y1seg[i];
+      for (int i = 0; i < 7; i++) r[ringN[3]++] = Y2seg[i];
+      for (int i = 0; i < 7; i++) r[ringN[3]++] = Y3seg[i];
+      for (int i = 0; i < 7; i++) r[ringN[3]++] = Y4seg[i]; }
+    { int *r = rings[4];
+      r[ringN[4]++] = LED_D; r[ringN[4]++] = LED_M; r[ringN[4]++] = LED_Y; r[ringN[4]++] = LED_LOGO;
+      if (dow >= 0 && dow < 7) { r[ringN[4]++] = DOW[dow][0]; r[ringN[4]++] = DOW[dow][1]; } }
+
+    int total = 0;
+    for (int rg = 0; rg < 5; rg++) {
+        // Arduino's random() is plenty for a visual shuffle with no security
+        // stake in it -- same reasoning as the C3 build's own esp_random() use.
+        for (int i = ringN[rg] - 1; i > 0; i--) {
+            int j = random(i + 1);
+            int tmp = rings[rg][i]; rings[rg][i] = rings[rg][j]; rings[rg][j] = tmp;
+        }
+        total += ringN[rg];
+    }
+    if (total == 0) return;
+
+    int targetDuty = dutyForPct(target_pct);
+    int stepDelay = 2400 / total;
+    int done = 0;
+    for (int rg = 0; rg < 5; rg++) {
+        for (int i = 0; i < ringN[rg]; i++) {
+            int out = rings[rg][i];
+            if (out >= 0 && out < NUM_OUTPUTS && target[out]) setSeg(out);
+            shiftFrame();
+            done++;
+            setDuty((int)((long)targetDuty * done / total));
+            delay(stepDelay);
+            yield();
+        }
+    }
+    memcpy(frame, target, sizeof(frame));
+    shiftFrame();
+    setDuty(targetDuty);
+}
+
 void setup() {
+    // OE (active-low: HIGH = off) driven dark before anything else, including
+    // Serial.begin()'s startup delay -- GPIO14 has no internal pull and is
+    // left floating from power-on until a pinMode() call configures it, which
+    // read as a brief flash to full brightness (OE floating/settling low)
+    // before this ran. Minimises that window to just the ROM
+    // bootloader/reset time, which is the one part firmware genuinely can't
+    // reach -- true fix for that residual sliver needs a pull-up resistor on
+    // the board itself, not firmware.
+    pinMode(PIN_OE, OUTPUT);
+    digitalWrite(PIN_OE, HIGH);
+
     Serial.begin(115200); delay(300);
-    radar.begin(Serial);
-    // Keep the clock ticking through every wait inside the driver -- see onIdle().
-    radar.onIdle(keepDisplayTicking);
     pinMode(PIN_SDI, OUTPUT); pinMode(PIN_CLK, OUTPUT);
     pinMode(PIN_LE, OUTPUT);  pinMode(PIN_OE, OUTPUT);
     pinMode(PIN_BUTTON, INPUT_PULLUP);   // idle HIGH, pressed pulls it to GND
@@ -2840,6 +2750,7 @@ void setup() {
     Wire.begin(PIN_SDA, PIN_SCL); Wire.setClock(100000); delay(100);
 
     loadConfig();
+    playBootAnimation();
     // Log the transitions, not every retry. The SDK re-fires the disconnect
     // event every couple of seconds for as long as it can't get back on, so one
     // brief outage used to write dozens of identical lines and push everything
@@ -2861,25 +2772,20 @@ void setup() {
         wifiDownSinceMs = millis();
         logAdd("WiFi disconnected: " + wifiReasonText((int)e.reason));
     });
-    lastPresenceMs = millis();   // grace period -- don't dim before the radar's had a chance to see anyone
-    brightness = cfg.manualPct;
-    setBrightness(brightness);
+    // Not `brightness = cfg.manualPct; setBrightness(brightness);` here --
+    // playBootAnimation() (above) already resolved and applied the correct
+    // mode-aware target via modeTargetPct(). Forcing manualPct unconditionally
+    // regardless of mode used to yank a schedule/sun-mode clock's brightness
+    // to the manual value for a moment right after boot animation finished.
     mqtt.setCallback(mqttCallback);
     mqtt.setBufferSize(768);   // HA discovery configs (with the device block) are bigger than the 256-byte default
-
-    // Push the desired report mode to the radar right away, for the common
-    // case where it's already up. If it isn't (the module can take longer to
-    // boot than the clock does, or hasn't been plugged in yet at this exact
-    // moment), loop() keeps retrying periodically -- see the radar mode-sync
-    // check below, which also re-applies this after the sensor reconnects
-    // from a reset later, not just once at startup.
-    // Sensor mode isn't set here: the module usually isn't finished booting
-    // when the clock reaches this point, so a switch now would just fail. The
-    // periodic check in loop() applies it once the sensor is actually up and
-    // streaming -- and does it in a way that can't leave the sensor stranded.
+    // Two separate timeouts. This one bounds waiting for the broker's reply;
+    // the TCP connect and writes use espClient's own, 5s by default.
+    mqtt.setSocketTimeout(2);
+    espClient.setTimeout(1000);
 
     if (wifiConnect()) {
-        // Untried candidate for ISSUES.md #1 (intermittent multi-minute
+        // Untried candidate for a known issue (intermittent multi-minute
         // unreachability, device otherwise alive): ESP8266 modem sleep is on by
         // default and periodically suspends the radio to save power, which is a
         // known cause of exactly this "server goes quiet, comes back on its
@@ -2895,27 +2801,13 @@ void setup() {
     httpServer.on("/api/state", HTTP_GET, apiState);
     httpServer.on("/api/config", HTTP_GET, apiConfigGet);
     httpServer.on("/api/log", HTTP_GET, apiLogGet);
-    // ORDER MATTERS HERE, unlike with the old server. ESP8266WebServer matched
-    // a route's path exactly; the async server also matches anything *below*
-    // it, and takes the first route that matches. So "/api/sensor" would
-    // swallow "/api/sensor/config" and every other sub-path if it came first --
-    // the sub-paths must be registered before it. Anything new under
-    // /api/sensor/ goes above this line, not below.
-    httpServer.on("/api/sensor/config", HTTP_GET, apiSensorConfigGet);
-    httpServer.on("/api/sensor/thresholds", HTTP_GET, apiSensorThresholdsGet);
-    httpServer.on("/api/sensor/calibrate/progress", HTTP_GET, apiSensorCalibrateProgressGet);
-    httpServer.on("/api/sensor", HTTP_GET, apiSensorGet);
-    httpServer.on("/api/sensor/autogain", HTTP_POST, apiSensorAutoGainPost);   // no body
     // The JSON-body POSTs: attachJsonPost() reassembles the streamed body and
     // checks auth before calling these -- see its comment.
     attachJsonPost("/api/config", apiConfigPost);
     attachJsonPost("/api/name", apiNamePost);
     attachJsonPost("/api/brightness", apiBrightnessPost);
     attachJsonPost("/api/cmd", apiCmdPost);
-    attachJsonPost("/api/sensor/config", apiSensorConfigPost);
-    attachJsonPost("/api/sensor/gate", apiSensorGatePost);
     attachJsonPost("/api/debugcmd", apiDebugCmdPost);
-    attachJsonPost("/api/sensor/calibrate", apiSensorCalibratePost);   // body optional
     // No browser upload form: a bare 404 on GET /update. The stock updater's
     // form was a second, unstyled way in that nobody wants and nobody tests;
     // the app does this properly, with progress. The only web UI this device
@@ -2934,16 +2826,12 @@ void setup() {
     // update faster than ~16 times a second.)
     httpServer.begin();
 
-    // Boot banner only in debug mode (cfg.serialDebug) -- otherwise this TX
-    // goes into the sensor's RX. In sensor mode the UART stays quiet.
-    if (cfg.serialDebug) {
-        Serial.println("\n=== Clockwise (SERIAL DEBUG MODE -- sensor paused) ===");
-        Serial.println("s=NTP sync  w=set known  u=set custom yyyy mo dd h24 mn ss  t=read  +/-=bright(1% steps)");
-        Serial.println("number=light one output  n/p=step  r=resume clock");
-        Serial.println("fNNN=set OE PWM freq (Hz)  cN=add chip N  x=clear manual");
-        Serial.println("g=toggle logo LED  l=toggle tick log  v=view raw RTC registers  a=WiFi-down notice timing");
-        if (mdnsHost.length()) Serial.printf("Local API: http://%s.local/api/info\n", mdnsHost.c_str());
-    }
+    Serial.println("\n=== Clockwise ===");
+    Serial.println("s=NTP sync  w=set known  u=set custom yyyy mo dd h24 mn ss  t=read  +/-=bright(1% steps)");
+    Serial.println("number=light one output  n/p=step  r=resume clock");
+    Serial.println("fNNN=set OE PWM freq (Hz)  cN=add chip N  x=clear manual");
+    Serial.println("g=toggle logo LED  l=toggle tick log  v=view raw RTC registers  a=WiFi-down notice timing");
+    if (mdnsHost.length()) Serial.printf("Local API: http://%s.local/api/info\n", mdnsHost.c_str());
     logAdd("Booted, reason: " + ESP.getResetReason());
 }
 
@@ -3065,38 +2953,9 @@ void apiDebugCmdPost(AsyncWebServerRequest *request, JsonDocument &doc) {
     request->send(200, "application/json", jsonToString(resp));
 }
 
-// The USB serial debug console -- only runs when cfg.serialDebug is true (the
-// app toggle), and only then is anything read from or printed to Serial. In
-// the default sensor mode this is never called and the UART is the radar's
-// alone. Use this with the sensor physically unplugged (USB shares its pins).
-// This is the same command set the clock had before the sensor took the UART.
+// The USB serial debug console -- Serial has no other consumer now that the
+// presence sensor's been split out, so this always runs.
 void handleSerialDebug() {
-    // Safety guard: if the sensor is still plugged in and streaming, its binary
-    // bytes are NOT console input -- executing them lit random segments
-    // (flicker), could set the RTC or write flash, and the un-capped drain
-    // starved the clock until it hung. So while the radar is still connected we
-    // just feed its bytes to the (harmless) parser and refuse to run commands.
-    // The console only goes live once the sensor's stream has actually stopped
-    // (radar.connected() false, ~2s after it's unplugged). Both loops are
-    // budget-capped so a flood can never monopolise the loop.
-    if (radar.connected()) {
-        int drain = 128;
-        while (Serial.available() && drain-- > 0) radar.feedByte((uint8_t)Serial.read());
-        return;
-    }
-    // Same guard, different blind spot it closes: whenever something holds the
-    // radar lock -- a calibration run, or an HTTP handler reading settings --
-    // the sensor is in config mode, so connected() correctly reads false (no
-    // normal streaming frames are arriving) -- but the sensor is still very
-    // much alive, actively exchanging protocol bytes with the lock holder on
-    // this same UART. Those are ACKs, not console input, and mustn't be fed to
-    // the streaming parser either (it doesn't understand config-mode framing)
-    // -- just leave the UART alone entirely; the lock holder reads them
-    // directly. Without this, starting calibration then arming the debug
-    // console (or vice versa) let calibration's own ACK bytes get misread as
-    // typed commands -- e.g. a stray 's' forced a real NTP sync, 'n'/'p'/'x'/a
-    // digit dropped the clock into manual mode, entirely from sensor noise.
-    if (radarBusy) return;
     int budget = 64;
     while (Serial.available() && budget-- > 0) {
         if (isDigit(Serial.peek())) {                       // number -> manual: light one output
@@ -3172,123 +3031,15 @@ void loop() {
         loopCounter = 0;
     }
 
-    // The UART is either the radar's or the debug console's -- cfg.serialDebug
-    // (the app toggle) picks which, and they are mutually exclusive because
-    // they share the one wire. Default (false): every incoming byte goes to the
-    // radar's parser and nothing is printed, so sensor data can never reach a
-    // command parser (that hijack blanked the display). True: the console runs
-    // and the radar is left idle -- use it with the sensor unplugged.
-    if (cfg.serialDebug) {
-        handleSerialDebug();
-    } else if (radarBusy) {
-        // Something owns the UART right now -- a calibration run, or an HTTP
-        // handler mid config-mode exchange. In either case the sensor isn't
-        // streaming normal frames, and whoever holds the lock is doing its own
-        // direct blocking reads on this same UART. Feeding those bytes into the
-        // radar's stream parser here would race with that and corrupt both, so
-        // leave the UART alone entirely until the lock clears.
-    } else {
-        // Budget-capped so a noisy/floating RX can't monopolise the loop and
-        // starve the display; leftover bytes are picked up next pass.
-        int serialBudget = 128;
-        while (Serial.available() && serialBudget-- > 0) {
-            radar.feedByte((uint8_t)Serial.read());
-        }
-        presenceDetected = radar.presence();
-    }
+    handleSerialDebug();
 
-    // Non-blocking calibration poll -- see the calRunning state block up top
-    // and apiSensorCalibratePost()/apiSensorCalibrateProgressGet(). Paced at
-    // 500ms like the old blocking loop was, and tolerates a few consecutive
-    // misses before giving up (the sensor keeps calibrating on its own
-    // regardless of whether the ESP heard the last status reply, so one
-    // dropped/garbled byte on a routine poll must not abort an otherwise-
-    // healthy run).
-    if (calRunning && millis() - calLastPollMs >= 500) {
-        calLastPollMs = millis();
-        uint8_t percent = 0;
-        bool finished = false;
-        if (radar.calibrationProgress(percent)) {
-            calGotAnyProgress = true;
-            calConsecutiveMisses = 0;
-            calPercent = percent;
-            if (percent >= 100) finished = true;
-        } else if (++calConsecutiveMisses >= 4) {
-            finished = true;   // ~2s of consecutive silence -- treat as genuinely gone
-        }
-        if (!finished && millis() - calStartMs >= 120000) finished = true;   // backstop
-        if (finished) {
-            if (calPercent >= 100) {
-                calGotInterference = radar.readCalibrationInterference(calInterference, calInterferenceGates);
-            }
-            radar.endConfig();
-            calRunning = false;
-            calDone = true;
-            radarBusy = false;   // taken by hand in apiSensorCalibratePost(); this
-                                 // is the one place the run can end, so this is the
-                                 // one place it gets released
-
-            logAdd("Calibration " + String(calPercent >= 100 ? "complete" : "stopped") + " at " + String(calPercent) + "%" +
-                   (calGotInterference && calInterference ? " (interference detected)" : ""));
-            if (!calGotAnyProgress) logAdd("Calibration failed: sensor not responding");
-        }
-    }
-
-    // Keeps the radar's actual report mode in sync with what's wanted --
-    // self-healing, not just a one-shot at boot. Covers the sensor booting
-    // slower than the clock, being plugged in after the clock's already up,
-    // or reconnecting after its own power blip. haveEnergyGates() reflects
-    // whichever mode its last real frame actually came in as, so this only
-    // does anything when they disagree -- harmless to check often.
-    // Radar keep-alive / recovery. Two conditions trigger a re-apply of the
-    // desired report mode:
-    //   1. Streaming, but in the wrong mode -> switch it.
-    //   2. Was streaming and has now gone SILENT (e.g. a settings read left it
-    //      stuck in config mode, or it reset) -> un-stick it. This case is the
-    //      important one: the old check only ran while connected(), so once the
-    //      sensor went quiet nothing ever recovered it and it stayed dead until
-    //      a reboot.
-    // The three commands run UNCONDITIONALLY (not gated on enableConfig
-    // succeeding): entering config mode pauses the stream, so if that command's
-    // ACK is lost in the data we must still send the exit, or the sensor is
-    // left muted. On a streaming sensor a stray setOutputMode/endConfig is just
-    // ignored; on a genuinely absent sensor all three are no-ops.
-    // radarBusy covers the old !calRunning check and more: with the async
-    // server, an HTTP handler's radar exchange can be in flight at any moment,
-    // not just a calibration. Skipping a tick costs nothing -- this only runs
-    // every 8s anyway, and a real fault is still there next time round.
-    static unsigned long lastRadarMaint = 0;
-    if (!cfg.serialDebug && !radarBusy && millis() - lastRadarMaint > 8000) {   // radar paused in debug mode / busy elsewhere
-        lastRadarMaint = millis();
-        RadarLock lock;   // holds the UART for the setEngineeringMode() exchange
-                          // below, so an HTTP handler can't cut into it
-        if (lock.acquired) {
-            const bool wrongMode = radar.connected() &&
-                                   radar.haveEnergyGates() != cfg.sensorEngineering;
-            // "was alive, now silent for >6s" -- lastByteMs()!=0 rules out a
-            // sensor that was simply never connected, so we don't hammer
-            // commands at an empty UART forever.
-            const bool wentSilent = !radar.connected() && radar.lastByteMs() != 0 &&
-                                    (millis() - radar.lastByteMs() > 6000);
-            if (wrongMode || wentSilent) {
-                logAdd(String("Radar recovery: ") + (wentSilent ? "went silent" : "wrong output mode"));
-                // 300ms, not the 2500ms default -- this is a lightweight periodic
-                // check (every 8s), meant to retry next cycle on a miss rather
-                // than block the main loop (and the display) for up to 2.5s.
-                radar.setEngineeringMode(cfg.sensorEngineering, 300);
-            }
-        }
-    }
-
-    // Blanks just the colon LED 800ms into each second, without waiting for
+    // Blanks just the colon LED 200ms into each second, without waiting for
     // the once-a-second full redraw below -- a cheap direct frame edit (no
     // RTC read, no digit recompute), so the flash timing doesn't depend on
-    // the 1Hz tick.
-    // File-scope, not static-local: keepDisplayTicking() drives the same blink
-    // while a long sensor write has this loop blocked, and both halves of the
-    // cycle have to agree on where they are in the second.
+    // the 1Hz tick. Matches the C3 build's actual blink feel (lit briefly,
+    // dark for most of the second) rather than the old 800/200 split.
     if (!manualMode && !btnPressed && colonOn &&
-        millis() - lastTick >= 800 && !colonBlankedThisSec) {
+        millis() - lastTick >= 200 && !colonBlankedThisSec) {
         colonBlankedThisSec = true;
         colonOn = false;
         frame[COLON_OUT] = false;
@@ -3313,7 +3064,6 @@ void loop() {
         if (rtcReadAll(h,pm,m,s,dd,mo,yr,dw)) {   // h is already h12 (1-12) -- RTC does the 12h conversion
             int h24 = (h % 12) + (pm ? 12 : 0);
             updateSchedule(h24, m, yr, mo, dd, true);   // fade -- automatic background schedule tick
-            applyPresenceOverlay(h24, m, yr, mo, dd);   // may override the above -- see its own comment
 
             // Once-a-day NTP check at 03:00. ntpSync() already skips the RTC
             // write unless drift exceeds its 2s tolerance, so this is cheap
@@ -3342,16 +3092,25 @@ void loop() {
             int dowRtc  = (dw == 0) ? 7 : dw;     // testing the actual fix: display uses the RTC's own register now
             int dowCalc = dowFromDate(yr, mo, dd); // still logged for comparison, not displayed
             renderAll(h,m,dd,mo,yr,dowRtc);
-            if (cfg.serialDebug && tickLogEnabled) Serial.printf("%02d:%02d:%02d %02d/%02d/%d dow(rtc)=%d dow(calc)=%d\n", h,m,s,dd,mo,yr,dowRtc,dowCalc);
+            if (tickLogEnabled) Serial.printf("%02d:%02d:%02d %02d/%02d/%d dow(rtc)=%d dow(calc)=%d\n", h,m,s,dd,mo,yr,dowRtc,dowCalc);
         }
     }
     if (WiFi.status() == WL_CONNECTED) {
         if (!mqtt.connected()) mqttReconnect();
         else {
             mqtt.loop();
-            if (millis() - lastMqttPublish >= 5000) {
+            // A broker that loses power never closes the connection, and
+            // publishing into it blocks once the send buffer fills. Hold off
+            // while the last batch is unacknowledged, then drop the link.
+            static int sendBufFull = 0;
+            const int sendBuf = espClient.availableForWrite();
+            if (sendBuf > sendBufFull) sendBufFull = sendBuf;
+            const unsigned long sincePublish = millis() - lastMqttPublish;
+            if (sincePublish >= 5000 && sendBuf >= sendBufFull) {
                 lastMqttPublish = millis();
                 mqttPublishState();
+            } else if (sincePublish >= 10000) {
+                espClient.abort();
             }
         }
     }
@@ -3387,10 +3146,6 @@ void loop() {
     }
 
     stepFade();
-    // Any sensor settings request the web server parked -- see RadarJob. It
-    // runs here, in the main loop, because that is the only context allowed to
-    // spend seconds talking to the radar.
-    serviceRadarJob();
     // No httpServer.handleClient() any more -- the async server is driven by
     // the TCP stack, not polled from here. That is the whole point of the
     // migration: a slow request no longer holds up this loop, and this loop no

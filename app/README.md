@@ -32,9 +32,15 @@ APK lands at `build/app/outputs/flutter-apk/app-release.apk`
 
 ## How it's laid out
 
+<p>
+  <img src="../docs/images/app-home.png" width="240" alt="Home screen with a live copy of the clock face">
+  <img src="../docs/images/app-automations.png" width="240" alt="Brightness automation following the sun">
+  <img src="../docs/images/app-display-tuning.png" width="240" alt="Display tuning: brightness curve and PWM frequency">
+</p>
+
 Two tabs and a settings gear — deliberately minimal.
 
-- **Home** — device name, online state, brightness, presence, WiFi signal,
+- **Home** — device name, online state, brightness, WiFi signal,
   uptime, MQTT state, last NTP sync + "sync now". Polls `/api/state` every 4s
   while foregrounded, and stops when the app is backgrounded.
 - **Automations** — a master toggle. ON shows the day/night brightness
@@ -97,7 +103,7 @@ uploads it to `http://<clock>/update`. The clock reboots into the new build.
 ## Testing without hardware
 
 `/api/*` can be mocked with a small HTTP server returning the same JSON as
-`firmware_pio/src/main.cpp`. Run it on a PC on the same WiFi and add that PC's
+`firmware/src/main.cpp`. Run it on a PC on the same WiFi and add that PC's
 IP as a device — discovery, polling, config writes and commands then exercise
 the real code paths. This is how the current build was verified.
 
@@ -114,7 +120,7 @@ lib/
   theme/
     app_theme.dart               — glassmorphism light + AMOLED dark themes
   screens/
-    home_screen.dart             — status, brightness, presence, sync, connection banner
+    home_screen.dart             — status, brightness, sync, connection banner
     automations_screen.dart      — day/night schedule vs manual brightness
     settings_screen.dart         — Appearance / Device / Advanced / My clocks + OTA
     add_device_screen.dart       — scan for clocks on WiFi, or add by address
@@ -128,7 +134,7 @@ lib/
 | Endpoint | Method | Purpose |
 |---|---|---|
 | `/api/info`   | GET  | name, fw, ip, chipId, authRequired (no PIN needed) |
-| `/api/state`  | GET  | brightness, presence, lastSync, rssi, uptime, mqttConnected |
+| `/api/state`  | GET  | brightness, lastSync, rssi, uptime, mqttConnected |
 | `/api/config` | GET  | persisted config (brightness schedule + MQTT broker) |
 | `/api/config` | POST | partial config update |
 | `/api/name`   | POST | rename the device |

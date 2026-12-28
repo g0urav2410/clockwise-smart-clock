@@ -151,3 +151,7 @@ footer.site a{color:var(--muted)}
 .docgrid a:hover{border-color:var(--accent)}
 .docgrid h3{margin:0 0 5px;font-size:17px}
 .docgrid p{margin:0;color:var(--muted);font-size:13.5px}
+
+.photos{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:18px 0}
+.photos img{width:100%;height:190px;object-fit:cover;object-position:top;border-radius:10px;display:block}
+@media(max-width:640px){.photos{grid-template-columns:repeat(2,1fr)}.photos img{height:150px}}
