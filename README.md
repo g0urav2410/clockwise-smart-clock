@@ -1,6 +1,9 @@
 # Clockwise
 
-**I took the brain out of a shop-bought wall clock and gave it a new one.**
+**My wall clock was so bright I couldn't sleep, so I gave it a new brain.**
+
+Every night it threw light straight into my eyes. All I wanted was a dimmer. I got
+one, and then I kept going.
 
 An Ajanta OLC-501 LED wall clock, no schematic, an unmarked chip in charge.
 Clockwise replaces that chip with a D1 Mini (ESP8266), so the clock sets itself,

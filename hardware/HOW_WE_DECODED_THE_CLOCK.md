@@ -17,7 +17,12 @@ year, and days of the week. Inside, a 24-pin microcontroller with markings that
 match no public datasheet, seven unknown 24-pin chips, four MOSFETs, and a
 real-time clock.
 
-The goal was total replacement: rip out the original brain, put an ESP8266 in
+It was also far too bright. At night it threw light straight into the eyes of
+anyone trying to sleep, and that is why this project exists: all we wanted was a
+way to turn it down.
+
+To control the brightness, we had to control the display. So the goal became
+total replacement: rip out the original brain, put an ESP8266 in
 its place, and drive every LED ourselves.
 
 ![The untouched OLC-501 board: seven driver chips spread between the LEDs, with the regulator in the middle](../docs/images/02-original-board.jpg)
@@ -270,6 +275,10 @@ Firmware doesn't know how bright the display is.
 ---
 
 ## Where it ended up
+
+The dimmer came first: a slider from full glare down to a faint glow. Then came
+the schedule, brightness that follows the sun, the app and Home Assistant. The
+clock now dims itself every night, which is all it was ever meant to do.
 
 The temporary wiring gave way to a tidy loom behind the case:
 
